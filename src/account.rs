@@ -181,6 +181,9 @@ pub struct AccountActionRequest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionOutcome {
     /// A side-effecting action with nothing to render (cross_signing_reset).
+    /// The page shows "Reset approved": the client still publishes the new keys,
+    /// and the page asks the window that opened it to do that now
+    /// (`notifyOpenerResetApproved` in the page script).
     Completed,
     /// A cross-signing reset whose grant could NOT be confirmed effective.
     ///
@@ -189,7 +192,7 @@ pub enum ActionOutcome {
     /// state Synapse's `keys/device_signing/upload` gate will honor (e.g. the
     /// readback itself failed, so effectiveness is indeterminate). This is the
     /// TRUTHFUL non-success outcome that replaces the historical unconditional
-    /// "Encryption keys reset" banner whenever effectiveness is not established,
+    /// success banner whenever effectiveness is not established,
     /// so the user is never told a half-applied reset succeeded. Carries
     /// human-readable `guidance` the page renders verbatim.
     ResetUnconfirmed { guidance: String },
@@ -2038,8 +2041,16 @@ function infoRow(label, value) {
 function renderOutcome(data) {
   switch (data && data.kind) {
     case 'completed':
-      showTerminal('Encryption keys reset',
-        'Your client can now set up new encryption keys. You can close this page.', true);
+      // Only the cross-signing reset answers 'completed'. What it completes is the
+      // approval: the client still has to publish its new keys, and the reset is not
+      // done until it has.
+      if (notifyOpenerResetApproved()) {
+        showTerminal('Reset approved',
+          'Your app is finishing the reset of your encryption keys. You can close this page.', true);
+      } else {
+        showTerminal('Reset approved',
+          'Return to your app to finish resetting your encryption keys. In Element, select Retry.', false);
+      }
       break;
     case 'reset_unconfirmed':
       // Truthful non-success: the reset grant could not be confirmed effective.
@@ -2075,6 +2086,30 @@ function renderOutcome(data) {
       break;
     default:
       showTerminal('Done', 'You can close this page.', true);
+  }
+}
+
+// Tell the client that opened this page that the reset is approved, so it publishes its
+// new cross-signing keys at once. Element Web opens this page with window.open from its
+// MSC4312 card ("Continue to account" / "Retry") and listens there for the message
+// "authDone" from exactly that window (FallbackAuthEntry: it compares event.source);
+// on it, it repeats the keys/device_signing/upload that Synapse refused. Without the
+// message the person has to go back and select Retry; a reset left at that point is
+// half done: the new private keys are already in secret storage, the server still
+// publishes the old public ones, and the client can neither verify nor link a device.
+// The target origin is '*' because this page cannot know the client's origin (a
+// cross-origin opener's location is unreadable) and the message is the fixed word
+// "authDone": it carries nothing about the account, and acting on it only repeats a
+// request the opener itself must authorize with its own access token.
+// Returns whether a message was sent.
+function notifyOpenerResetApproved() {
+  if (ACTION !== 'org.matrix.cross_signing_reset') return false;
+  try {
+    if (!window.opener || window.opener.closed) return false;
+    window.opener.postMessage('authDone', '*');
+    return true;
+  } catch (_) {
+    return false;
   }
 }
 

@@ -410,11 +410,80 @@ test('R-G4: cross_signing_reset calls allow_cross_signing_reset on Synapse', asy
 
   await page.goto('/account?action=org.matrix.cross_signing_reset');
   await page.click('#btn-wallet');
-  // Outcome kind 'completed' renders the "Encryption keys reset" terminal.
-  await expect(page.getByText('Encryption keys reset')).toBeVisible();
+  // Outcome kind 'completed' is the approval. Opened directly (no client window to
+  // tell), the page says the reset is not finished and where to finish it.
+  await expect(page.getByText('Reset approved')).toBeVisible();
+  await expect(page.getByText('Return to your app to finish resetting your encryption keys')).toBeVisible();
 
   const s = await mockState();
   expect(s.calls).toContain('POST /_synapse/mas/allow_cross_signing_reset');
+});
+
+test('an approved cross-signing reset tells the client window that opened the page to retry', async ({ page, context }) => {
+  // Element Web opens the account page with window.open from its MSC4312 card and
+  // retries the refused keys/device_signing/upload when that window posts it
+  // "authDone" (it checks event.source). Without the message the person must go back
+  // and select Retry, and a reset left there is half done. Here the client is a page
+  // on another origin (the Synapse mock), like Element Web beside siwx-oidc.
+  await mockReset();
+  const w = makeWallet();
+  await mockSeedUser(w.did);
+
+  await page.goto(`${MOCK}/__state`);
+  expect(new URL(page.url()).origin).not.toBe(new URL(BASE).origin);
+  // Open the window first and give it the wallet, then load the account page in it,
+  // so the page's script finds the mock wallet; the opener relation stays.
+  const [popup] = await Promise.all([
+    context.waitForEvent('page'),
+    page.evaluate(() => {
+      window.__received = [];
+      window.__popup = window.open('about:blank', '_blank');
+      window.addEventListener('message', (e) => {
+        window.__received.push({ data: e.data, fromPopup: e.source === window.__popup });
+      });
+    }),
+  ]);
+  await injectMockWallet(popup, w);
+  await page.evaluate((url) => { window.__popup.location.href = url; },
+    `${BASE}/account?action=org.matrix.cross_signing_reset`);
+  await popup.waitForURL(/\/account\?action=org\.matrix\.cross_signing_reset/);
+  await popup.click('#btn-wallet');
+  await expect(popup.getByText('Your app is finishing the reset')).toBeVisible();
+
+  await page.waitForFunction(() => window.__received.length > 0);
+  expect(await page.evaluate(() => window.__received)).toEqual([{ data: 'authDone', fromPopup: true }]);
+  const s = await mockState();
+  expect(s.calls).toContain('POST /_synapse/mas/allow_cross_signing_reset');
+});
+
+test('only an approved reset messages the opener; another action sends nothing', async ({ page, context }) => {
+  // The message means "retry the cross-signing upload". A page opened for any other
+  // action (here the session list) must never send it, or a client waiting on a
+  // reset would retry before the person approved anything.
+  await mockReset();
+  const w = makeWallet();
+  await mockSeedUser(w.did);
+  await mockSeed(w.mxid, 'SIWX_opener_list');
+
+  await page.goto(`${MOCK}/__state`);
+  const [popup] = await Promise.all([
+    context.waitForEvent('page'),
+    page.evaluate(() => {
+      window.__received = [];
+      window.__popup = window.open('about:blank', '_blank');
+      window.addEventListener('message', (e) => { window.__received.push(e.data); });
+    }),
+  ]);
+  await injectMockWallet(popup, w);
+  await page.evaluate((url) => { window.__popup.location.href = url; },
+    `${BASE}/account?action=org.matrix.devices_list`);
+  await popup.waitForURL(/\/account\?action=org\.matrix\.devices_list/);
+  await popup.click('#btn-wallet');
+  await expect(popup.locator('.device-row')).toHaveCount(1);
+
+  // Give a stray message time to arrive before asserting there was none.
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => window.__received)).toEqual([]);
 });
 
 test('R-G6 + H13: account_erase deactivates(erase=true) AND purges WebAuthn credentials', async ({ page }) => {
