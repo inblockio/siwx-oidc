@@ -1114,6 +1114,20 @@ with this deployment enforces recovery setup on the first device instead.
   When a client needs the user to approve a reset, it opens that URL from
   `account_management_uri`, the user re-authenticates, siwx-oidc plants the
   grant, and the client retries the upload.
+- **The page asks the client to retry.** Element Web opens the account page with
+  `window.open` and retries the refused `keys/device_signing/upload` when that
+  window posts it the message `authDone` (it checks the message's source). So once
+  the reset is approved, the page posts `authDone` to the window that opened it,
+  says "Reset approved" and that the app is finishing the reset, and closes. A page
+  with no opener (opened directly, or by a client in a separate browser) says the
+  reset is approved but not finished, and asks the person to return to the app
+  (in Element Web: select Retry). Before this, the page said the keys were reset
+  and closed, and a person who never selected Retry was left with a half-done reset:
+  Element Web had already written the new private keys to secret storage, the server
+  still published the old public ones, and that session could neither verify itself
+  nor link a new device (QR login fails after the new device signs in, because the
+  existing session cannot export matching keys). Only another reset from the client
+  repairs that state; the server cannot finish it, since it never sees the keys.
 - A failed cross-signing bootstrap is often silent on the client. Upstream
   context: [matrix-rust-sdk#1641](https://github.com/matrix-org/matrix-rust-sdk/issues/1641)
   and [element-meta#2410](https://github.com/element-hq/element-meta/issues/2410),

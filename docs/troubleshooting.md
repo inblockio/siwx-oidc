@@ -169,6 +169,25 @@ sending device. An earlier approval-time warning based on the published master
 key raced first-time key setup and warned healthy users; it was removed in June
 2026.
 
+**Second cause: a half-done reset.** The approving session started a
+cross-signing reset that never finished: Element Web wrote new private keys to
+secret storage, Synapse refused the public keys (`POST keys/device_signing/upload`
+answered 401, with no later 200), and the person approved the reset on the account
+page but never returned to select Retry. The server still publishes the old
+identity, the session's keys do not match it, and Element Web throws when it
+exports them for the new device. Signs: the new device's tokens are issued and it
+sends its success message over the rendezvous, the existing session fetches the new
+device once, then sends nothing and deletes the rendezvous; Synapse's account data
+shows `m.cross_signing.*` rewritten after the last change of the published master
+key. Each attempt leaves a signed-in device behind for the new device.
+
+**Fix.** Finish a reset from that session: Element Web → Settings → Encryption →
+Advanced → Reset digital identity, approve it on the account page, and let the
+retry run (the account page asks Element Web to retry once the reset is approved;
+see "Resetting keys" in [matrix-integration.md](matrix-integration.md#cross-signing)).
+Then set up recovery and link the device again. Remove the devices the failed
+attempts left.
+
 ## Cross-signing
 
 - **First-time setup** works without user-interactive auth (MSC3967) as long as
