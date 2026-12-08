@@ -19,9 +19,13 @@
  *  S1  Settings, Voice & Video: "Calls open in" is shown and starts on "Element call"
  *  S2  starting value: a click on the call button starts Element's call (a call frame), no window opens
  *  S3  choosing "aqua-meet" in the dialog is written to A's account data, without reload of Element
- *  S4  first click: one window opens, its address is <aqua-meet>/r/<room id>?from=element, its name is aqua-meet-call,
- *      Element starts no call and stays on the timeline
- *  S5  second click: no new window, no second request to aqua-meet, the window's page is the same (no reload)
+ *  S4  first click: one window opens, its address is <aqua-meet>/r/<room id>#from=element&t=<time> (the flag is in the
+ *      fragment), its name is aqua-meet-call, it has no link back to Element (window.opener is null), Element starts no
+ *      call and stays on the timeline
+ *  S5  second click: no new window, no second request to aqua-meet, the window's page is the same (no reload); the address
+ *      was assigned again with a changed fragment and nothing else
+ *  S5b the window has gone to another page of aqua-meet (the stub's /host): the next click loads the room's call in the
+ *      same window (one more request, the room's address), still no second window
  *  S6  the video room keeps Element's call: a call frame, no window
  *  S7  choosing "Element call" again: the next click starts Element's call, without reload of Element
  *  S8  cleanup, always: the stored setting removed, A signed out (other devices removed)
@@ -222,14 +226,17 @@ test('EW-AM1 Calls open in aqua-meet: one window, a second click only brings it 
 
     // ---------------- S4
     let win;
-    await step('S4', 'first click: one aqua-meet window, the room\'s address, the name aqua-meet-call, no Element call', async () => {
+    const pageOf = (u) => { const x = new URL(u); return x.origin + x.pathname + x.search; };
+    await step('S4', 'first click: one aqua-meet window, the room\'s address, the name aqua-meet-call, no link back, no Element call', async () => {
       await openRoomById(page, ROOM_ID);
       stubRequests = 0;
       win = await clickCall(15_000);
       check(win, 'no window opened');
       await win.waitForURL(`${aquaOrigin}/r/**`, { timeout: 20_000 });
-      const want = `${aquaOrigin}/r/${encodeURIComponent(ROOM_ID)}?from=element`;
-      check(win.url() === want, `the window is at ${win.url()}, wanted ${want}`);
+      const wantPage = `${aquaOrigin}/r/${encodeURIComponent(ROOM_ID)}`;
+      check(pageOf(win.url()) === wantPage && /^#from=element&t=\d+$/.test(new URL(win.url()).hash), `the window is at ${win.url()}, wanted ${wantPage}#from=element&t=<time>`);
+      const opener = await win.evaluate(() => window.opener);
+      check(opener === null, 'the window still has a link back to the Element tab (window.opener)');
       const name = await win.evaluate(() => window.name);
       check(name === WINDOW_NAME, `the window's name is ${JSON.stringify(name)}`);
       check(popups.length === 1, `${popups.length} windows are open`);
@@ -240,29 +247,47 @@ test('EW-AM1 Calls open in aqua-meet: one window, a second click only brings it 
     }, ['S3'], hookOn ? null : NO_HOOK);
 
     // ---------------- S5
-    await step('S5', 'second click: no new window, no second request, no reload of the window', async () => {
+    await step('S5', 'second click: no new window, no second request, no reload of the window; only the fragment changed', async () => {
       const origin0 = await win.evaluate(() => ({ stub: window.__stub, time: performance.timeOrigin }));
+      const url0 = win.url();
       const again = await clickCall(5_000);
       check(!again, 'a second window opened');
       await sleep(1500);
+      check(pageOf(win.url()) === pageOf(url0) && win.url() !== url0, `the address was ${url0}, now ${win.url()}: wanted the same page and a changed fragment`);
       check(popups.length === 1, `${popups.length} windows are open`);
       check(stubRequests === 1, `aqua-meet was asked ${stubRequests} time(s): the window was reloaded`);
       const origin1 = await win.evaluate(() => ({ stub: window.__stub, time: performance.timeOrigin }));
       check(origin1.stub === origin0.stub && origin1.time === origin0.time, 'the window\'s page was replaced');
       check(!win.isClosed(), 'the window was closed');
       check(!callFrame(), 'Element started its own call');
-      return { requests: stubRequests, windows: popups.length };
+      return { requests: stubRequests, windows: popups.length, url: win.url() };
     }, ['S4']);
+
+    // ---------------- S5b
+    await step('S5b', 'a window that left the room\'s page: the click loads the room\'s call in the same window', async () => {
+      const requests0 = stubRequests;
+      await win.evaluate(() => { location.href = '/host'; });
+      await win.waitForURL(`${aquaOrigin}/host`, { timeout: 20_000 });
+      check(stubRequests === requests0 + 1, `the window's move to /host made ${stubRequests - requests0} request(s)`);
+      const again = await clickCall(5_000);
+      check(!again && popups.length === 1, 'a second window opened');
+      await win.waitForURL(`${aquaOrigin}/r/**`, { timeout: 20_000 });
+      check(pageOf(win.url()) === `${aquaOrigin}/r/${encodeURIComponent(ROOM_ID)}`, `the window is at ${win.url()}`);
+      check(stubRequests === requests0 + 2, `the click made ${stubRequests - requests0 - 1} request(s), wanted 1 (the room's page)`);
+      check(!callFrame(), 'Element started its own call');
+      return { url: win.url(), requests: stubRequests };
+    }, ['S5']);
 
     // ---------------- S6
     await step('S6', 'a video room keeps Element\'s call, no window', async () => {
       const before = popups.length;
+      const requests0 = stubRequests;
       await openRoomById(page, VIDEO_ID).catch(() => {}); // a video room's view is the call: the composer never shows
       const origin = await expectBuiltInCall();
       check(popups.length === before, 'a window opened for a video room');
-      check(stubRequests === 1, `aqua-meet was asked ${stubRequests} time(s)`);
+      check(stubRequests === requests0, `aqua-meet was asked ${stubRequests - requests0} more time(s)`);
       return { callFrame: origin };
-    }, ['S5']);
+    }, ['S5b']);
 
     // ---------------- S7
     await step('S7', 'choosing Element call again: the next click starts Element\'s call, without reload', async () => {
