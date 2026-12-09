@@ -20,8 +20,9 @@
  *  S2  starting value: a click on the call button starts Element's call (a call frame), no window opens
  *  S3  choosing "aqua-meet" in the dialog is written to A's account data, without reload of Element
  *  S4  first click: one window opens, its address is <aqua-meet>/r/<room id>#from=element&t=<time> (the flag is in the
- *      fragment), its name is aqua-meet-call, it has no link back to Element (window.opener is null), Element starts no
- *      call and stays on the timeline
+ *      fragment), its name is aqua-meet-call, it is the only window (it keeps its link back to Element on purpose: without
+ *      it Chromium refuses the second click's address change and opens a second window; entry 17, issue 107), Element
+ *      starts no call and stays on the timeline
  *  S5  second click: no new window, no second request to aqua-meet, the window's page is the same (no reload); the address
  *      was assigned again with a changed fragment and nothing else
  *  S5b the window has gone to another page of aqua-meet (the stub's /host): the next click loads the room's call in the
@@ -232,7 +233,7 @@ test('EW-AM1 Calls open in aqua-meet: one window, a second click only brings it 
     // ---------------- S4
     let win;
     const pageOf = (u) => { const x = new URL(u); return x.origin + x.pathname + x.search; };
-    await step('S4', 'first click: one aqua-meet window, the room\'s address, the name aqua-meet-call, no link back, no Element call', async () => {
+    await step('S4', 'first click: one aqua-meet window, the room\'s address, the name aqua-meet-call, the only window, no Element call', async () => {
       await openRoomById(page, ROOM_ID);
       stubRequests = 0;
       win = await clickCall(15_000);
@@ -240,8 +241,8 @@ test('EW-AM1 Calls open in aqua-meet: one window, a second click only brings it 
       await win.waitForURL(`${aquaOrigin}/r/**`, { timeout: 20_000 });
       const wantPage = `${aquaOrigin}/r/${encodeURIComponent(ROOM_ID)}`;
       check(pageOf(win.url()) === wantPage && /^#from=element&t=\d+$/.test(new URL(win.url()).hash), `the window is at ${win.url()}, wanted ${wantPage}#from=element&t=<time>`);
-      const opener = await win.evaluate(() => window.opener);
-      check(opener === null, 'the window still has a link back to the Element tab (window.opener)');
+      // The link back to the Element tab is kept on purpose (issue 107): a window that was cut loose refuses the next
+      // address change and is not found by name. What a person relies on is checked instead: one window of that name.
       const name = await win.evaluate(() => window.name);
       check(name === WINDOW_NAME, `the window's name is ${JSON.stringify(name)}`);
       check(popups.length === 1, `${popups.length} windows are open`);
