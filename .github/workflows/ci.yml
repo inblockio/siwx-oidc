@@ -627,3 +627,38 @@ jobs:
             /tmp/siwx-oidc.log
             /tmp/synapse-mock.log
           if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Formal TLA+ state-machine model check (TLC) + canonical state ledger gate.
+  # Runs all five positive models (deadlock freedom + safety + liveness) and
+  # five negative-control LegacyMode=TRUE bug reproductions in < 60 s, then
+  # verifies docs/state-machine/STATE-LEDGER.md matches spec/tla/Types.tla.
+  # Needs no secrets, so fork PRs run it in full.
+  # ---------------------------------------------------------------------------
+  tla-model-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
+
+      - name: Download and verify pinned tla2tools.jar (v1.8.0)
+        run: |
+          java -version
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $RUNNER_TEMP/tla2tools.jar" \
+            | sha256sum -c -
+
+      - name: Ledger script unit tests
+        run: python3 -m unittest scripts/test_check_tla_ledger.py
+
+      - name: Run TLC positive models, negative controls and ledger check
+        run: |
+          python3 scripts/check-tla-ledger.py \
+            --tla-jar "$RUNNER_TEMP/tla2tools.jar" \
+            --check-clean

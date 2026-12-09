@@ -1,0 +1,53 @@
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "check-tla-ledger.py"
+spec = importlib.util.spec_from_file_location("check_tla_ledger", SCRIPT_PATH)
+mod = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+sys.modules["check_tla_ledger"] = mod
+spec.loader.exec_module(mod)
+
+
+class TestCheckTlaLedger(unittest.TestCase):
+    def test_parse_types_tla_extracts_exact_tiers_and_boundary(self) -> None:
+        ew, syn, tiers = mod.parse_types_tla(mod.TYPES_TLA)
+        self.assertEqual(ew, "v1.12.35")
+        self.assertEqual(syn, "v1.165.0")
+        self.assertEqual(len(tiers["OWNED"]), 28)
+        self.assertEqual(len(tiers["OBSERVED"]), 11)
+        self.assertEqual(len(tiers["OUT"]), 3)
+        self.assertIn("OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT", tiers["OWNED"])
+        self.assertIn("OBS_CRYPTO_HALF_RESET_QR_BLOCKED", tiers["OBSERVED"])
+        self.assertIn("OUT_PASSKEY_LOST_UNRECOVERABLE", tiers["OUT"])
+
+    def test_parse_markers_extracts_valid_json_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "test.log"
+            log.write_text(
+                'noise line\n'
+                '##STATE## {"state":"OWNED_AUTH_IDLE","suite":"rust:oidc","mode":"asserted"}\n'
+                '##STATE## {bad json\n'
+                'prefix ##STATE## {"state":"OBS_WIN_BUSY_TIMEOUT_EXIT","suite":"ew:p2","mode":"observed"}\n',
+                encoding="utf-8",
+            )
+            found = mod.parse_markers([str(log)])
+            self.assertEqual(set(found.keys()), {"OWNED_AUTH_IDLE", "OBS_WIN_BUSY_TIMEOUT_EXIT"})
+            self.assertEqual(found["OWNED_AUTH_IDLE"][0]["mode"], "asserted")
+            self.assertEqual(found["OBS_WIN_BUSY_TIMEOUT_EXIT"][0]["mode"], "observed")
+
+    def test_all_out_states_have_approved_accepted_gaps(self) -> None:
+        _, _, tiers = mod.parse_types_tla(mod.TYPES_TLA)
+        gaps = json.loads(mod.ACCEPTED_GAPS_JSON.read_text(encoding="utf-8"))["accepted_gaps"]
+        for sid in tiers["OUT"]:
+            self.assertIn(sid, gaps)
+            self.assertTrue(gaps[sid]["owner"])
+            self.assertTrue(gaps[sid]["runbook"])
+
+
+if __name__ == "__main__":
+    unittest.main()
