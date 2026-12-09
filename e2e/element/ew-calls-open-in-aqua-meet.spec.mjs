@@ -130,8 +130,10 @@ test.describe.configure({ mode: 'serial' });
 test.beforeAll(async ({ browser }) => {
   if (!USER_DIR) return;
   context = await browser.newContext({ viewport: { width: 1400, height: 900 }, permissions: ['camera', 'microphone'] });
-  context.on('page', (p) => popups.push(p));
   page = await context.newPage();
+  // Registered only now: the Element tab above must not be counted as an aqua-meet window (the first real run read
+  // one window as "2 windows are open" because the listener was already there when newPage() opened the tab).
+  context.on('page', (p) => popups.push(p));
 });
 
 let aquaOrigin = null;
@@ -139,7 +141,10 @@ async function cleanup() {
   if (cleaned) return; cleaned = true;
   const c = {};
   try {
-    if (page && !page.isClosed() && (await page.evaluate(() => !!window.mxMatrixClientPeg?.get?.()).catch(() => false))) {
+    // A failure right after a reload of Element (S2, S7) leaves the client still starting: wait for it and its first sync,
+    // or the stored setting would stay on "aqua-meet" (an account data that has not synced yet reads as "not set").
+    if (page && !page.isClosed() && (await page.waitForFunction(() => !!window.mxMatrixClientPeg?.get?.(), null, { timeout: 30_000 }).then(() => true, () => false))) {
+      await ready().catch(() => {});
       c.settingRemoved = await clearStoredSetting().catch((e) => `error ${String(e).slice(0, 100)}`);
       c.signOut = await standingUserSignOut(page);
     } else c.signOut = 'no signed-in client on the page';
@@ -249,11 +254,22 @@ test('EW-AM1 Calls open in aqua-meet: one window, a second click only brings it 
     // ---------------- S5
     await step('S5', 'second click: no new window, no second request, no reload of the window; only the fragment changed', async () => {
       const origin0 = await win.evaluate(() => ({ stub: window.__stub, time: performance.timeOrigin }));
-      const url0 = win.url();
+      const realHref = () => win.evaluate(() => location.href);
+      const url0 = await realHref();
+      // What the second click does, seen from both ends: the view-room actions Element dispatched (a call click sends one
+      // with view_call) and the fragment changes the window saw. Only read when the address check below fails.
+      await win.evaluate(() => { window.__am1Hash = []; window.addEventListener('hashchange', (e) => window.__am1Hash.push(e.newURL)); });
+      await page.evaluate(() => {
+        window.__am1Views = [];
+        window.__am1Token = window.mxDispatcher.register((p) => { if (p?.action === 'view_room') window.__am1Views.push({ room: p.room_id, view_call: p.view_call, trigger: p.metricsTrigger }); });
+      });
       const again = await clickCall(5_000);
       check(!again, 'a second window opened');
       await sleep(1500);
-      check(pageOf(win.url()) === pageOf(url0) && win.url() !== url0, `the address was ${url0}, now ${win.url()}: wanted the same page and a changed fragment`);
+      const url1 = await realHref();
+      const views = await page.evaluate(() => { window.mxDispatcher.unregister(window.__am1Token); return window.__am1Views; });
+      const hashes = await win.evaluate(() => window.__am1Hash);
+      check(pageOf(url1) === pageOf(url0) && url1 !== url0, `the address was ${url0}, now ${url1} (Playwright reads ${win.url()}): wanted the same page and a changed fragment; Element dispatched ${JSON.stringify(views)}; the window saw hashchange ${JSON.stringify(hashes)}`);
       check(popups.length === 1, `${popups.length} windows are open`);
       check(stubRequests === 1, `aqua-meet was asked ${stubRequests} time(s): the window was reloaded`);
       const origin1 = await win.evaluate(() => ({ stub: window.__stub, time: performance.timeOrigin }));
