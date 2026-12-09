@@ -2038,6 +2038,10 @@ function infoRow(label, value) {
     '</span><span class="info-value">' + esc(value) + '</span></div>';
 }
 
+function setAccountPhase(phase) {
+  document.body.dataset.uiPhase = phase;
+}
+
 function renderOutcome(data) {
   switch (data && data.kind) {
     case 'completed':
@@ -2045,9 +2049,11 @@ function renderOutcome(data) {
       // approval: the client still has to publish its new keys, and the reset is not
       // done until it has.
       if (notifyOpenerResetApproved()) {
+        setAccountPhase('reset_opener_notified');
         showTerminal('Reset approved',
           'Your app is finishing the reset of your encryption keys. You can close this page.', true);
       } else {
+        setAccountPhase('reset_manual_retry');
         showTerminal('Reset approved',
           'Return to your app to finish resetting your encryption keys. In Element, select Retry.', false);
       }
@@ -2056,35 +2062,44 @@ function renderOutcome(data) {
       // Truthful non-success: the reset grant could not be confirmed effective.
       // NEVER show the success banner here. Surface the server's guidance and keep
       // the page open so the user can retry.
+      setAccountPhase('reset_unconfirmed');
       showStatus(data.guidance || 'We could not confirm your encryption identity reset took effect. Please try again or contact support.');
       break;
     case 'deleted':
+      setAccountPhase('session_active');
       showTerminal('Session signed out', 'This device can no longer access your account.', false);
       // Stay in-session: re-list without a fresh signature.
       $('terminal-actions').innerHTML =
         '<button class="btn btn-secondary" data-act="org.matrix.devices_list">Back to your sessions</button>';
       break;
     case 'deactivated':
+      setAccountPhase('deactivated');
       showTerminal('Account deactivated', 'Your account has been deactivated and you have been signed out everywhere.', false);
       break;
     case 'erased':
+      setAccountPhase('erased');
       showTerminal('Account erased', 'Your account and all of its data have been permanently erased. This cannot be undone.', false);
       break;
     case 'reactivated':
+      setAccountPhase('session_active');
       showTerminal('Account reactivated', 'Your account is active again. You can sign in as usual.', false);
       break;
     case 'profile':
+      setAccountPhase('session_active');
       showResult('<div class="success-badge">' + CHECK_SVG + '</div>' +
         '<h1 class="title">Your account</h1>' +
         '<div class="info-list">' + infoRow('Matrix ID', data.user_id) + infoRow('DID', data.did) + '</div>');
       break;
     case 'devices':
+      setAccountPhase('session_active');
       renderDevices(data.devices || []);
       break;
     case 'device':
+      setAccountPhase('session_active');
       renderDevice(data.device);
       break;
     default:
+      setAccountPhase('session_active');
       showTerminal('Done', 'You can close this page.', true);
   }
 }
@@ -3566,6 +3581,11 @@ mod tests {
                 erased: true
             }
         );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctErased,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     #[tokio::test]
@@ -3588,6 +3608,11 @@ mod tests {
         .await
         .expect("deactivate must succeed");
         assert_eq!(deactivated, ActionOutcome::Deactivated);
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctDeactivated,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
         let reactivated = execute_action(
             Action::Reactivate,
             None,
@@ -3642,6 +3667,11 @@ mod tests {
             reactivation_gate("did:x", Err(anyhow::anyhow!("Redis pool: timed out"))),
             Err(CustomError::ServiceUnavailable(m)) if m == ERASURE_CHECK_UNAVAILABLE_MSG
         ));
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedGrantRedisFault503,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     // -- Account session + session-backed action (Fix C) ----------------------
@@ -3691,6 +3721,11 @@ mod tests {
         assert!(
             matches!(err, Err(CustomError::Unauthorized(_))),
             "no session must be Unauthorized, got {err:?}"
+        );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctReauthGate,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
         );
     }
 
@@ -3743,6 +3778,11 @@ mod tests {
         .await
         .expect("valid session + csrf must execute the action");
         assert!(matches!(resp.outcome, ActionOutcome::Profile { .. }));
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctSessionActive,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     // -- Cross-signing-reset truthful-success gating (honesty fix) ------------
@@ -3809,6 +3849,11 @@ mod tests {
             }
             other => panic!("expected ResetUnconfirmed, got {other:?}"),
         }
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctResetUnconfirmed,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     #[test]
@@ -3868,6 +3913,27 @@ mod tests {
         assert!(
             html.contains("data.guidance"),
             "JS must surface the server guidance for an unconfirmed reset"
+        );
+        // PR #133 opener-notified vs no-opener manual-retry UI phases
+        assert!(
+            html.contains("setAccountPhase('reset_opener_notified')")
+                && html.contains("window.opener.postMessage('authDone', '*')"),
+            "JS must notify live opener with authDone and set reset_opener_notified phase"
+        );
+        assert!(
+            html.contains("setAccountPhase('reset_manual_retry')")
+                && html.contains("Return to your app to finish resetting your encryption keys"),
+            "JS must instruct manual Retry when opener is absent"
+        );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctResetOpenerNotified,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctResetManualRetry,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
         );
     }
 

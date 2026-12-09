@@ -1416,6 +1416,11 @@ mod tests {
             );
         }
         assert!(!TeardownPolicy::revoke(true).deletes_device(Some(GrantKind::Oidc)));
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedGrantRevokedDeviceDeleted,
+            "rust:compat",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     /// H7: standalone (no Synapse) logout still revokes the session's Redis

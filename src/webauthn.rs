@@ -482,7 +482,7 @@ struct LinkChallengeState {
     primary_did: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct LinkFinishResponse {
     pub credential_id: String,
     pub primary_did: String,
@@ -1308,32 +1308,104 @@ pub async fn delete_linked_credential(
     Ok(true)
 }
 
-pub async fn link_finish(
+/// Guard `/link/webauthn/start` and `/link/webauthn/finish` against linking a
+/// passkey onto a deactivated or erased account (`AuthIdentity.tla`:
+/// `NoLinkToDeadAccount`, closes the 2026-08-02 dead-account link gap).
+///
+/// Checks both the durable Redis erasure marker (including when no Synapse
+/// client is configured) and Synapse's deactivation state (via
+/// [`reject_if_deactivated`]). Fails closed (`503`) on any Redis or Synapse
+/// probe error, and refuses (`401`) on deactivated or erased accounts.
+pub async fn reject_if_dead_account_for_link(
+    synapse: Option<&crate::synapse_client::SynapseClient>,
+    redis: &RedisClient,
+    did: &str,
+) -> Result<(), crate::oidc::CustomError> {
+    use siwx_oidc::state::{evaluate_link_account_gate, LinkAccountState, LinkGateDecision};
+
+    let modern_localpart = siwx_oidc::mxid::localpart_for(did);
+    let erased_state = match redis.is_account_erased(&modern_localpart, did).await {
+        Ok(true) => LinkAccountState::Erased,
+        Ok(false) => LinkAccountState::Active,
+        Err(e) => {
+            warn!(
+                did = %did,
+                error = %e,
+                "erasure probe failed during passkey link, failing closed"
+            );
+            LinkAccountState::Indeterminate
+        }
+    };
+    match evaluate_link_account_gate(erased_state) {
+        LinkGateDecision::Allow => {}
+        LinkGateDecision::RefuseDeadAccount => {
+            info!(did = %did, "rejecting passkey link for erased account");
+            return Err(crate::oidc::CustomError::Unauthorized(
+                DEACTIVATED_REJECT_MSG.to_string(),
+            ));
+        }
+        LinkGateDecision::ServiceUnavailable => {
+            return Err(crate::oidc::CustomError::ServiceUnavailable(
+                DEACTIVATION_CHECK_UNAVAILABLE_MSG.to_string(),
+            ));
+        }
+    }
+
+    reject_if_deactivated(synapse, did).await
+}
+
+pub async fn link_finish_guarded(
     webauthn: &Webauthn,
     redis: &RedisClient,
+    synapse: Option<&crate::synapse_client::SynapseClient>,
     session_id: &str,
     reg_response: RegisterPublicKeyCredential,
-) -> Result<LinkFinishResponse> {
+) -> std::result::Result<LinkFinishResponse, crate::oidc::CustomError> {
     // Retrieve and consume the link challenge state.
     let state_json = redis
         .take_ceremony_state(Ceremony::Link, session_id)
-        .await?
-        .ok_or_else(|| anyhow!("No link challenge found (expired or already used)"))?;
+        .await
+        .map_err(crate::oidc::CustomError::Other)?
+        .ok_or_else(|| {
+            crate::oidc::CustomError::BadRequest(
+                "No link challenge found (expired or already used)".to_string(),
+            )
+        })?;
 
-    let link_state: LinkChallengeState = serde_json::from_str(&state_json)
-        .map_err(|e| anyhow!("Failed to deserialize link challenge state: {}", e))?;
-    let reg_state: PasskeyRegistration = serde_json::from_str(&link_state.reg_state_json)
-        .map_err(|e| anyhow!("Failed to deserialize registration state: {}", e))?;
+    let link_state: LinkChallengeState = serde_json::from_str(&state_json).map_err(|e| {
+        crate::oidc::CustomError::Other(anyhow!(
+            "Failed to deserialize link challenge state: {}",
+            e
+        ))
+    })?;
+
+    // Re-check dead-account status at finish time to close the TOCTOU window
+    // if the account was deactivated or erased between /start and /finish.
+    reject_if_dead_account_for_link(synapse, redis, &link_state.primary_did).await?;
+
+    let reg_state: PasskeyRegistration =
+        serde_json::from_str(&link_state.reg_state_json).map_err(|e| {
+            crate::oidc::CustomError::Other(anyhow!(
+                "Failed to deserialize registration state: {}",
+                e
+            ))
+        })?;
 
     let passkey = webauthn
         .finish_passkey_registration(&reg_response, &reg_state)
-        .map_err(|e| anyhow!("WebAuthn registration verification failed: {:?}", e))?;
+        .map_err(|e| {
+            crate::oidc::CustomError::Other(anyhow!(
+                "WebAuthn registration verification failed: {:?}",
+                e
+            ))
+        })?;
 
     let cred_id_b64 = URL_SAFE_NO_PAD.encode(passkey.cred_id());
 
     // Store the credential persistently (same as register_finish).
-    let cred_json = serde_json::to_string(&passkey)
-        .map_err(|e| anyhow!("Failed to serialize passkey: {}", e))?;
+    let cred_json = serde_json::to_string(&passkey).map_err(|e| {
+        crate::oidc::CustomError::Other(anyhow!("Failed to serialize passkey: {}", e))
+    })?;
     //
     // Refuse-overwrite (design 05 GP-CLM-02, gap G3): neither the credential key nor the
     // link key may exist yet, so a request that names a known credential id can neither
@@ -1343,9 +1415,12 @@ pub async fn link_finish(
     let link_key = format!("{}/{}", LINK_PREFIX, cred_id_b64);
     if !redis
         .set_nx_raw_guarded(&cred_key, &link_key, &cred_json)
-        .await?
+        .await
+        .map_err(crate::oidc::CustomError::Other)?
     {
-        return Err(anyhow!("credential id already registered"));
+        return Err(crate::oidc::CustomError::Other(anyhow!(
+            "credential id already registered"
+        )));
     }
 
     // Store the link mapping: cred_id → primary_did.
@@ -1353,12 +1428,13 @@ pub async fn link_finish(
         primary_did: link_state.primary_did.clone(),
         label: "linked".to_string(),
     };
-    let link_json = serde_json::to_string(&link_entry)
-        .map_err(|e| anyhow!("Failed to serialize link entry: {}", e))?;
+    let link_json = serde_json::to_string(&link_entry).map_err(|e| {
+        crate::oidc::CustomError::Other(anyhow!("Failed to serialize link entry: {}", e))
+    })?;
     if let Err(e) = redis.set_raw(&link_key, &link_json).await {
         // The core removes its own credential when its link write fails (G2).
         let _ = redis.del_raw(&cred_key).await;
-        return Err(e);
+        return Err(crate::oidc::CustomError::Other(e));
     }
 
     // Maintain the webauthn:by_did reverse index against the PRIMARY (wallet) DID:
@@ -1394,6 +1470,17 @@ pub async fn link_finish(
         credential_id: cred_id_b64,
         primary_did: link_state.primary_did,
     })
+}
+
+pub async fn link_finish(
+    webauthn: &Webauthn,
+    redis: &RedisClient,
+    session_id: &str,
+    reg_response: RegisterPublicKeyCredential,
+) -> Result<LinkFinishResponse> {
+    link_finish_guarded(webauthn, redis, None, session_id, reg_response)
+        .await
+        .map_err(|e| anyhow!("{e}"))
 }
 
 pub struct WebauthnConfig {
@@ -1934,7 +2021,98 @@ mod tests {
             }
             other => panic!("expected Unauthorized, got {:?}", other),
         }
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthRefusedDeactivated,
+            "rust:webauthn",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
         handle.abort();
+    }
+
+    /// AuthIdentity.tla (`NoLinkToDeadAccount`, closes 2026-08-02 dead-account link gap):
+    /// `/link/webauthn/start` and `/link/webauthn/finish` must refuse both a Synapse-deactivated
+    /// account (401) and a Redis-erased account (401) and fail closed (503) on probe failure,
+    /// without storing any credential or link entry. Needs Redis.
+    #[tokio::test]
+    async fn dead_account_link_gate_refuses_deactivated_erased_and_toctou_finish() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let legacy = legacy_localpart(DEACTIVATION_TEST_DID);
+        let (synapse_deactivated, h1) = spawn_mas_mock(MasMock {
+            existing: HashSet::from([legacy.clone()]),
+            users: HashMap::from([(legacy.clone(), true)]),
+            ..MasMock::default()
+        })
+        .await;
+
+        let err = reject_if_dead_account_for_link(
+            Some(&synapse_deactivated),
+            &redis,
+            DEACTIVATION_TEST_DID,
+        )
+        .await
+        .expect_err("deactivated account must be refused before linking a passkey");
+        assert!(
+            matches!(err, crate::oidc::CustomError::Unauthorized(ref m) if m == DEACTIVATED_REJECT_MSG),
+            "expected Unauthorized(DEACTIVATED_REJECT_MSG), got {err:?}"
+        );
+        h1.abort();
+
+        // Erased account (durable Redis erasure marker) is refused even without Synapse.
+        let erased_did = format!("did:pkh:eip155:1:0x{:040x}", rand::random::<u128>());
+        let erased_lp = siwx_oidc::mxid::localpart_for(&erased_did);
+        redis
+            .mark_account_erased(&erased_lp, &erased_did)
+            .await
+            .unwrap();
+        let err = reject_if_dead_account_for_link(None, &redis, &erased_did)
+            .await
+            .expect_err("erased account must be refused before linking a passkey");
+        assert!(
+            matches!(err, crate::oidc::CustomError::Unauthorized(ref m) if m == DEACTIVATED_REJECT_MSG),
+            "expected Unauthorized for erased account, got {err:?}"
+        );
+
+        // TOCTOU check: even if a LinkChallengeState was minted before erasure,
+        // `link_finish_guarded` refuses before writing any credential or link entry.
+        let base_url = Url::parse("https://auth.example.test").unwrap();
+        let wa_cfg = build_webauthn(&base_url, None, None).unwrap();
+        let sid = format!("link-toctou-{}", Uuid::new_v4());
+        let _ccr = link_start(&wa_cfg.webauthn, &redis, &sid, &erased_did, None)
+            .await
+            .unwrap();
+        let dummy_reg: RegisterPublicKeyCredential = serde_json::from_value(serde_json::json!({
+            "id": "Y3JlZA",
+            "rawId": "Y3JlZA",
+            "type": "public-key",
+            "response": {
+                "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVk",
+                "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0"
+            }
+        }))
+        .unwrap();
+        let finish_err = link_finish_guarded(&wa_cfg.webauthn, &redis, None, &sid, dummy_reg)
+            .await
+            .expect_err("link_finish_guarded must refuse an erased account before writing");
+        assert!(
+            matches!(finish_err, crate::oidc::CustomError::Unauthorized(_)),
+            "expected Unauthorized from link_finish_guarded, got {finish_err:?}"
+        );
+        assert!(
+            redis
+                .get_passkeys_for_did(&erased_did, |_| None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "refused link must leave zero passkeys stored for the erased DID"
+        );
+
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthLinkRefusedDeadAccount,
+            "rust:webauthn",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     /// The two `Ok` arms, pinned so the gate cannot become a blanket reject the

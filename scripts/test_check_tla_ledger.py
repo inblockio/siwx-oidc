@@ -31,13 +31,18 @@ class TestCheckTlaLedger(unittest.TestCase):
             log.write_text(
                 'noise line\n'
                 '##STATE## {"state":"OWNED_AUTH_IDLE","suite":"rust:oidc","mode":"asserted"}\n'
+                '# \\#\\#STATE\\#\\# {"state":"OWNED_AUTH_WALLET_SIGNED","suite":"js:loginReducer","mode":"asserted"}\n'
                 '##STATE## {bad json\n'
                 'prefix ##STATE## {"state":"OBS_WIN_BUSY_TIMEOUT_EXIT","suite":"ew:p2","mode":"observed"}\n',
                 encoding="utf-8",
             )
             found = mod.parse_markers([str(log)])
-            self.assertEqual(set(found.keys()), {"OWNED_AUTH_IDLE", "OBS_WIN_BUSY_TIMEOUT_EXIT"})
+            self.assertEqual(
+                set(found.keys()),
+                {"OWNED_AUTH_IDLE", "OWNED_AUTH_WALLET_SIGNED", "OBS_WIN_BUSY_TIMEOUT_EXIT"},
+            )
             self.assertEqual(found["OWNED_AUTH_IDLE"][0]["mode"], "asserted")
+            self.assertEqual(found["OWNED_AUTH_WALLET_SIGNED"][0]["suite"], "js:loginReducer")
             self.assertEqual(found["OBS_WIN_BUSY_TIMEOUT_EXIT"][0]["mode"], "observed")
 
     def test_all_out_states_have_approved_accepted_gaps(self) -> None:
@@ -47,6 +52,26 @@ class TestCheckTlaLedger(unittest.TestCase):
             self.assertIn(sid, gaps)
             self.assertTrue(gaps[sid]["owner"])
             self.assertTrue(gaps[sid]["runbook"])
+
+    def test_observed_evidence_invalidated_when_boundary_tag_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ev_path = Path(td) / "observed_evidence.json"
+            mod.write_observed_evidence(
+                ev_path,
+                "v1.12.35",
+                "v1.165.0",
+                ["OBS_CRYPTO_CONSISTENT", "OBS_WIN_BUSY_TIMEOUT_EXIT"],
+                {
+                    "OBS_CRYPTO_CONSISTENT": [{"state": "OBS_CRYPTO_CONSISTENT", "suite": "ew:pr133", "mode": "asserted"}],
+                    "OBS_WIN_BUSY_TIMEOUT_EXIT": [{"state": "OBS_WIN_BUSY_TIMEOUT_EXIT", "suite": "ew:p2", "mode": "observed"}],
+                },
+            )
+            matching = mod.load_observed_evidence(ev_path, "v1.12.35", "v1.165.0")
+            self.assertEqual(set(matching.keys()), {"OBS_CRYPTO_CONSISTENT"})
+            self.assertEqual(matching["OBS_CRYPTO_CONSISTENT"][0]["suite"], "ew:pr133")
+            # Changing Element Web or Synapse tag must invalidate cached OBSERVED evidence.
+            self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.36", "v1.165.0"), {})
+            self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.35", "v1.166.0"), {})
 
 
 if __name__ == "__main__":

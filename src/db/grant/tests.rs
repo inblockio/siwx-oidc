@@ -359,6 +359,11 @@ async fn the_current_refresh_token_rotates_into_a_new_pair() {
         .expect("the new access token is accepted");
     assert_eq!(found.generation, 1);
     assert_eq!(found.exp, p.pair.access_exp);
+    crate::state::emit_state_marker(
+        crate::state::CanonicalState::OwnedGrantActive,
+        "rust:grant",
+        crate::state::MarkerMode::Asserted,
+    );
 }
 
 /// I4 / H2 (unit): the replay of the previous token returns the same pair at
@@ -385,6 +390,11 @@ async fn a_replay_returns_the_same_pair_until_the_successor_is_used() {
             timeless(RotateOutcome::Replayed(first.clone()))
         );
     }
+    crate::state::emit_state_marker(
+        crate::state::CanonicalState::OwnedGrantRotatedReplayable,
+        "rust:grant",
+        crate::state::MarkerMode::Asserted,
+    );
 
     // An hour later by the grant's own record: the decision reads no clock.
     let key = grant_key(&issued.grant_id);

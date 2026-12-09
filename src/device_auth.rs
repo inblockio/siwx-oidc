@@ -643,8 +643,12 @@ const BASE = document.body.dataset.base;
 let currentUserCode = document.body.dataset.userCode || '';
 
 const $ = (id) => document.getElementById(id);
+function setDevicePhase(phase) {
+  document.body.dataset.uiPhase = phase;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
+  setDevicePhase('lookup');
   const input = $('user_code');
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); lookupCode(); } });
   input.addEventListener('input', () => hideStatus());
@@ -674,6 +678,7 @@ async function lookupCode() {
       $('auth-section').classList.remove('hidden');
       $('display-code').textContent = code;
       renderExpectedAccount(info);
+      setDevicePhase('offer');
       hideStatus();
     } else {
       const t = await r.text();
@@ -874,9 +879,11 @@ function showTerminal(kind, warning) {
   const title = $('terminal-title');
   const subtitle = $('terminal-subtitle');
   if (kind === 'approved') {
+    setDevicePhase('approved');
     badge.innerHTML = CHECK_SVG;
     title.textContent = 'Device approved';
   } else {
+    setDevicePhase('denied');
     badge.innerHTML = X_SVG;
     title.textContent = 'Device denied';
   }
@@ -890,6 +897,7 @@ function showTerminal(kind, warning) {
 }
 
 function showCodeSection() {
+  setDevicePhase('lookup');
   $('code-section').classList.remove('hidden');
   $('auth-section').classList.add('hidden');
 }
@@ -1671,6 +1679,11 @@ mod tests {
             asked,
             "the stored answer is reused; the homeserver is not asked again"
         );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedDeviceCodePendingHint,
+            "rust:device_auth",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     /// When the server cannot tell (no homeserver here), the passkey button stays and
@@ -1889,6 +1902,11 @@ mod tests {
             "the code stays pending"
         );
         assert_eq!(after.did, None, "no identity is recorded on a refusal");
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedDeviceCodeWrongAccount,
+            "rust:device_auth",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
 
         let right = device_approve_passkey(&db, &issued.user_code, &alice, None, None)
             .await

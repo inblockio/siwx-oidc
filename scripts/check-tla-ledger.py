@@ -38,6 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TLA_DIR = REPO_ROOT / "spec" / "tla"
 TYPES_TLA = TLA_DIR / "Types.tla"
 ACCEPTED_GAPS_JSON = TLA_DIR / "accepted_gaps.json"
+OBSERVED_EVIDENCE_JSON = TLA_DIR / "observed_evidence.json"
 LEDGER_PATH = REPO_ROOT / "docs" / "state-machine" / "STATE-LEDGER.md"
 
 POSITIVE_MODELS: List[Tuple[str, str, str]] = [
@@ -223,7 +224,7 @@ def parse_markers(patterns: List[str]) -> Dict[str, List[dict]]:
         elif os.path.isfile(pat):
             files.append(pat)
 
-    marker_re = re.compile(r"##STATE##\s*(\{.*\})")
+    marker_re = re.compile(r"(?:##|\\#\\#)STATE(?:##|\\#\\#)\s*(\{.*\})")
     for fpath in files:
         with open(fpath, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -239,6 +240,52 @@ def parse_markers(patterns: List[str]) -> Dict[str, List[dict]]:
                     continue
                 found.setdefault(sid, []).append(ev)
     return found
+
+
+def load_observed_evidence(path: Path, ew_tag: str, syn_tag: str) -> Dict[str, List[dict]]:
+    if not path.is_file():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    ev_ew = doc.get("element_web_tag")
+    ev_syn = doc.get("synapse_tag")
+    if ev_ew != ew_tag or ev_syn != syn_tag:
+        print(
+            f"WARNING: {path} is stale for pinned boundary ({ev_ew}/{ev_syn} != {ew_tag}/{syn_tag}); "
+            "ignoring stored OBSERVED markers until re-certified.",
+            file=sys.stderr,
+        )
+        return {}
+    out: Dict[str, List[dict]] = {}
+    for sid, suites in sorted((doc.get("observed") or {}).items()):
+        for suite in suites:
+            out.setdefault(sid, []).append({"state": sid, "suite": suite, "mode": "asserted"})
+    return out
+
+
+def merge_markers(base: Dict[str, List[dict]], extra: Dict[str, List[dict]]) -> Dict[str, List[dict]]:
+    merged: Dict[str, List[dict]] = {k: list(v) for k, v in base.items()}
+    for sid, evs in extra.items():
+        merged.setdefault(sid, []).extend(evs)
+    return merged
+
+
+def write_observed_evidence(
+    path: Path, ew_tag: str, syn_tag: str, observed_ids: List[str], markers: Dict[str, List[dict]]
+) -> None:
+    observed_map: Dict[str, List[str]] = {}
+    for sid in observed_ids:
+        suites = sorted(
+            {str(e.get("suite", "unknown")) for e in markers.get(sid, []) if e.get("mode") == "asserted"}
+        )
+        if suites:
+            observed_map[sid] = suites
+    payload = {
+        "schema_version": 1,
+        "element_web_tag": ew_tag,
+        "synapse_tag": syn_tag,
+        "observed": observed_map,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
 
 
 def render_ledger(
@@ -347,6 +394,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run TLC state-machine checks and verify state ledger.")
     ap.add_argument("--tla-jar", help="Path to pinned tla2tools.jar")
     ap.add_argument("--markers", nargs="*", default=[], help="Log file paths or globs containing ##STATE## markers")
+    ap.add_argument("--markers-only", action="store_true", help="Validate ##STATE## markers against Types.tla without running TLC")
+    ap.add_argument("--write-observed-evidence", action="store_true", help="Write spec/tla/observed_evidence.json from asserted OBSERVED markers")
     ap.add_argument("--write-ledger", action="store_true", help="Write docs/state-machine/STATE-LEDGER.md")
     ap.add_argument("--check-clean", action="store_true", help="Fail if committed STATE-LEDGER.md differs")
     ap.add_argument("--enforce-owned", action="store_true", help="Fail if any OWNED state lacks an asserted marker")
@@ -354,7 +403,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        jar = resolve_tla_jar(args.tla_jar)
+        jar = None if args.markers_only else resolve_tla_jar(args.tla_jar)
         ew_tag, syn_tag, tiers = parse_types_tla(TYPES_TLA)
         gaps_doc = json.loads(ACCEPTED_GAPS_JSON.read_text(encoding="utf-8"))
         accepted_gaps: Dict[str, dict] = gaps_doc.get("accepted_gaps", {})
@@ -368,55 +417,63 @@ def main() -> int:
         print(f"ERROR: OUT states missing from accepted_gaps.json: {missing_out}", file=sys.stderr)
         return 1
 
-    work_root = make_work_root()
-    total_t0 = time.monotonic()
-
     pos_results: List[TlcResult] = []
-    failed = False
-
-    print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
-    for module, cfg, desc in POSITIVE_MODELS:
-        res = run_tlc(jar, module, cfg, desc, work_root)
-        pos_results.append(res)
-        status = "PASS" if res.returncode == 0 else "FAIL"
-        print(
-            f"  [{status}] {module} ({cfg}): {res.distinct_states} distinct states "
-            f"in {res.elapsed_s:.2f}s"
-        )
-        if res.returncode != 0:
-            failed = True
-            print(res.output, file=sys.stderr)
-
-    print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
     neg_results: List[Tuple[TlcResult, List[str]]] = []
-    for module, cfg, expected_invs, desc in NEGATIVE_CONTROLS:
-        res = run_tlc(jar, module, cfg, desc, work_root)
-        neg_results.append((res, expected_invs))
-        ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
-        status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
-        print(
-            f"  [{status}] {module} ({cfg}): violated={res.violated_invariant} "
-            f"in {res.elapsed_s:.2f}s"
-        )
-        if not ok:
+
+    if not args.markers_only:
+        assert jar is not None
+        work_root = make_work_root()
+        total_t0 = time.monotonic()
+        failed = False
+
+        print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
+        for module, cfg, desc in POSITIVE_MODELS:
+            res = run_tlc(jar, module, cfg, desc, work_root)
+            pos_results.append(res)
+            status = "PASS" if res.returncode == 0 else "FAIL"
+            print(
+                f"  [{status}] {module} ({cfg}): {res.distinct_states} distinct states "
+                f"in {res.elapsed_s:.2f}s"
+            )
+            if res.returncode != 0:
+                failed = True
+                print(res.output, file=sys.stderr)
+
+        print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
+        for module, cfg, expected_invs, desc in NEGATIVE_CONTROLS:
+            res = run_tlc(jar, module, cfg, desc, work_root)
+            neg_results.append((res, expected_invs))
+            ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+            status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
+            print(
+                f"  [{status}] {module} ({cfg}): violated={res.violated_invariant} "
+                f"in {res.elapsed_s:.2f}s"
+            )
+            if not ok:
+                failed = True
+                print(res.output, file=sys.stderr)
+
+        total_elapsed = time.monotonic() - total_t0
+        print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")
+        if total_elapsed > 60.0:
+            print("ERROR: TLC total wall time exceeded 60s CI budget", file=sys.stderr)
             failed = True
-            print(res.output, file=sys.stderr)
 
-    total_elapsed = time.monotonic() - total_t0
-    print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")
-    if total_elapsed > 60.0:
-        print("ERROR: TLC total wall time exceeded 60s CI budget", file=sys.stderr)
-        failed = True
+        if failed:
+            return 1
 
-    if failed:
-        return 1
-
-    markers = parse_markers(args.markers)
+    live_markers = parse_markers(args.markers)
+    stored_observed = load_observed_evidence(OBSERVED_EVIDENCE_JSON, ew_tag, syn_tag)
+    markers = merge_markers(stored_observed, live_markers)
     known = set(tiers["OWNED"] + tiers["OBSERVED"] + tiers["OUT"])
     unknown_markers = sorted(set(markers.keys()) - known)
     if unknown_markers:
         print(f"ERROR: Unknown ##STATE## IDs not in spec/tla/Types.tla: {unknown_markers}", file=sys.stderr)
         return 1
+
+    if args.write_observed_evidence:
+        write_observed_evidence(OBSERVED_EVIDENCE_JSON, ew_tag, syn_tag, tiers["OBSERVED"], live_markers)
+        print(f"Wrote {OBSERVED_EVIDENCE_JSON}")
 
     if args.enforce_owned:
         missing_owned = [
@@ -444,19 +501,36 @@ def main() -> int:
             )
             return 1
 
-    ledger_md = render_ledger(ew_tag, syn_tag, tiers, pos_results, neg_results, markers, accepted_gaps)
-    if args.write_ledger:
-        LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-        LEDGER_PATH.write_text(ledger_md, encoding="utf-8")
-        print(f"Wrote {LEDGER_PATH}")
+    if not args.markers_only:
+        ledger_md = render_ledger(ew_tag, syn_tag, tiers, pos_results, neg_results, markers, accepted_gaps)
+        if args.write_ledger:
+            LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LEDGER_PATH.write_text(ledger_md, encoding="utf-8")
+            print(f"Wrote {LEDGER_PATH}")
 
-    if args.check_clean:
-        if not LEDGER_PATH.is_file() or LEDGER_PATH.read_text(encoding="utf-8") != ledger_md:
-            print(
-                f"ERROR: {LEDGER_PATH} is out of date. Re-run with --write-ledger.",
-                file=sys.stderr,
-            )
-            return 1
+        if args.check_clean:
+            if not LEDGER_PATH.is_file() or LEDGER_PATH.read_text(encoding="utf-8") != ledger_md:
+                print(
+                    f"ERROR: {LEDGER_PATH} is out of date. Re-run with --write-ledger.",
+                    file=sys.stderr,
+                )
+                return 1
+    else:
+        o_cov = sum(
+            1
+            for sid in tiers["OWNED"]
+            if any(e.get("mode") == "asserted" for e in markers.get(sid, []))
+        )
+        b_cov = sum(
+            1
+            for sid in tiers["OBSERVED"]
+            if any(e.get("mode") == "asserted" for e in markers.get(sid, []))
+        )
+        print(
+            f"Markers OK: OWNED={o_cov}/{len(tiers['OWNED'])} asserted, "
+            f"OBSERVED={b_cov}/{len(tiers['OBSERVED'])} asserted, "
+            f"OUT={len(tiers['OUT'])} accepted"
+        )
 
     return 0
 
