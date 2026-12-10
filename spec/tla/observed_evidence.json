@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "element_web_tag": "v1.12.35",
+  "synapse_tag": "v1.165.0",
+  "observed": {
+    "OBS_CRYPTO_CONSISTENT": [
+      "ew:pr133-reset-popup"
+    ],
+    "OBS_CRYPTO_FIRST_DEVICE_SETUP": [
+      "ew:pr133-reset-popup"
+    ],
+    "OBS_CRYPTO_TOMBSTONE_RECOVERED": [
+      "ew:journey-reset-after-no-recovery"
+    ],
+    "OBS_CRYPTO_INDETERMINATE_UNLOCK_ONLY": [
+      "ew:window-occlusion"
+    ],
+    "OBS_CRYPTO_RESET_LOSS_PREVIEW": [
+      "ew:pr133-reset-popup"
+    ],
+    "OBS_CRYPTO_RESET_401_POPUP_AUTO_RETRY": [
+      "ew:pr133-reset-popup"
+    ],
+    "OBS_CRYPTO_HALF_RESET_QR_BLOCKED": [
+      "ew:half-reset-qr-guard"
+    ],
+    "OBS_WIN_SINGLE_MODAL_UNOCCLUDED": [
+      "ew:window-occlusion"
+    ],
+    "OBS_WIN_POST_DONE_NO_REPROMPT": [
+      "ew:window-occlusion"
+    ],
+    "OBS_WIN_BUSY_TIMEOUT_EXIT": [
+      "ew:window-occlusion"
+    ],
+    "OBS_WIN_POPUP_BLOCKED_IN_TAB_EXIT": [
+      "ew:pr133-reset-popup"
+    ]
+  }
+}

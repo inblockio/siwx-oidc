@@ -9,6 +9,13 @@
 	import { createSiweMessage } from 'viem/siwe';
 	import Cookies from 'js-cookie';
 	import { createWalletConfig, connectWallet, SIGN_IN_CHAIN } from './wallet';
+	import {
+		initialLoginState,
+		isPasskeyBusy,
+		reduceLoginState,
+		type LoginUiEvent,
+		type LoginUiState,
+	} from './loginReducer';
 
 	export let domain: string;
 	export let nonce: string;
@@ -20,13 +27,23 @@
 	export let code_challenge_method: string;
 	export let response_mode: string;
 
-	let status = 'Not Logged In';
-	let error: string | null = null;
-	let connecting = false;
-	let passkeyLoading = false;
-	let linkingPasskey = false;
-	let showLinkOption = false;
-	let linkSuccess = false;
+	let ui: LoginUiState = initialLoginState();
+	function dispatch(ev: LoginUiEvent) {
+		ui = reduceLoginState(ui, ev);
+	}
+
+	$: error = ui.error;
+	$: connecting = ui.kind === 'wallet_connecting';
+	$: passkeyLoading = isPasskeyBusy(ui);
+	$: linkingPasskey = ui.kind === 'link_in_progress';
+	$: showLinkOption =
+		ui.kind === 'wallet_signed' || ui.kind === 'link_in_progress' || ui.kind === 'link_done';
+	$: linkSuccess = ui.kind === 'link_done';
+	$: detectedMxid = ui.detectedMxid;
+	$: newUserGate = ui.kind === 'new_user_gate' ? { mxid: ui.mxid } : null;
+	$: secondRequest = ui.kind === 'need_second_assertion' ? ui.secondRequest : null;
+	$: linkedPasskeyLogin = ui.linkedPasskeyLogin;
+
 	let client_metadata: any = {};
 	let mounted = false;
 	// The operator's terms and privacy policy, read from discovery
@@ -34,22 +51,6 @@
 	// pages link. Unset means none was configured, and the footer links nothing.
 	let tosUri: string | null = null;
 	let policyUri: string | null = null;
-
-	// --- Passkey scoping + new-user gate (Task 5) ---
-	// When /webauthn/authenticate/start is scoped by a valid siwx_user cookie the
-	// server returns `detected_mxid`. Unscoped (no/forged cookie or the `all:true`
-	// escape) it is null and the UI behaves exactly as before. Method availability
-	// is resolved live (the passkey ceremony) / locally (is a wallet provider
-	// injected?), never predicted from a server-reported hint.
-	let detectedMxid: string | null = null;
-	// Set when authenticate/finish reports `new_user: true`: signing in would CREATE
-	// a brand-new account, so we gate instead of auto-redirecting. Holds the mxid to
-	// show. null = no gate.
-	let newUserGate: { mxid: string } | null = null;
-	// Second-assertion request parked until the user clicks Continue (a new gesture).
-	let secondRequest: any = null;
-	// Two-RP deployment: the server offers sign-in with a linked (wallet-linked) passkey.
-	let linkedPasskeyLogin = false;
 
 	// The wallet step and what it may ask a wallet for: ./wallet.ts.
 	const config = createWalletConfig();
@@ -76,7 +77,7 @@
 		if (resp.status !== 400) return false;
 		const body = await resp.clone().json().catch(() => null);
 		if (!body || body.error !== 'login_session_expired') return false;
-		status = 'Sign-in timed out';
+		dispatch({ type: 'SESSION_EXPIRED' });
 		window.location.replace(buildSignInUrl());
 		return true;
 	}
@@ -120,34 +121,33 @@
 	});
 
 	async function handleConnect() {
-		if (connecting) return;
-		connecting = true;
-		error = null;
-		status = 'Connecting...';
+		if (ui.kind !== 'idle') return;
+		dispatch({ type: 'WALLET_START' });
 
 		try {
 			const result = await connectWallet(config);
 
 			if (result.accounts.length > 0) {
 				await performSignIn(result.accounts[0]);
+			} else {
+				dispatch({ type: 'WALLET_NO_ACCOUNTS' });
 			}
 		} catch (e: any) {
+			let msg: string;
 			if (e.name === 'ConnectorNotFoundError' || e.message?.includes('No injected')) {
-				error = 'No wallet detected. Please install MetaMask or another Ethereum wallet extension.';
+				msg = 'No wallet detected. Please install MetaMask or another Ethereum wallet extension.';
 			} else if (e.name === 'UserRejectedRequestError') {
-				error = 'Connection rejected.';
+				msg = 'Connection rejected.';
 			} else {
-				error = e.shortMessage || e.message || 'Failed to connect wallet';
+				msg = e.shortMessage || e.message || 'Failed to connect wallet';
 			}
-			status = 'Not Logged In';
+			dispatch({ type: 'WALLET_FAILED', error: msg });
 			console.error(e);
-		} finally {
-			connecting = false;
 		}
 	}
 
 	async function performSignIn(address: string) {
-		status = 'Signing message...';
+		dispatch({ type: 'WALLET_SIGNING' });
 
 		const expirationTime = new Date(
 			new Date().getTime() + 2 * 24 * 60 * 60 * 1000, // 48h
@@ -181,20 +181,17 @@
 			secure: window.location.protocol === 'https:',
 		});
 
-		showLinkOption = true;
-		status = 'Signed — link a passkey or continue';
+		dispatch({ type: 'WALLET_SIGNED' });
 	}
 
 	function proceedToSignIn() {
-		status = 'Redirecting...';
+		dispatch({ type: 'PROCEED_REDIRECT' });
 		window.location.replace(buildSignInUrl());
 	}
 
 	async function handleLinkPasskey() {
-		if (linkingPasskey) return;
-		linkingPasskey = true;
-		error = null;
-		status = 'Linking passkey to wallet...';
+		if (ui.kind !== 'wallet_signed') return;
+		dispatch({ type: 'LINK_START' });
 
 		try {
 			const startResp = await fetch('/link/webauthn/start', {
@@ -203,6 +200,7 @@
 				body: '{}',
 			});
 			if (!startResp.ok) {
+				if (await leaveIfSessionExpired(startResp)) return;
 				throw new Error(await startResp.text());
 			}
 			const options = await startResp.json();
@@ -233,21 +231,18 @@
 				}),
 			});
 			if (!finishResp.ok) {
+				if (await leaveIfSessionExpired(finishResp)) return;
 				throw new Error(await finishResp.text());
 			}
 
 			const result = await finishResp.json();
-			linkSuccess = true;
-			status = `Passkey linked to ${result.primary_did.substring(0, 30)}...`;
+			dispatch({ type: 'LINK_SUCCEEDED', primaryDid: result.primary_did });
 		} catch (e: any) {
-			if (e.name === 'NotAllowedError') {
-				error = 'Passkey linking was cancelled.';
-			} else {
-				error = e.message || 'Passkey linking failed';
-			}
-			status = 'Link failed — you can still continue';
-		} finally {
-			linkingPasskey = false;
+			const msg =
+				e.name === 'NotAllowedError'
+					? 'Passkey linking was cancelled.'
+					: e.message || 'Passkey linking failed';
+			dispatch({ type: 'LINK_FAILED', error: msg });
 		}
 	}
 
@@ -327,54 +322,32 @@
 		// "Continue" action), so cancelling leaves zero Synapse state.
 		const result = await finishResp.json().catch(() => ({}));
 		if (result && result.new_user === true) {
-			newUserGate = { mxid: result.mxid || '' };
-			status = 'New account — confirm to continue';
+			dispatch({ type: 'PASSKEY_NEW_USER_GATE', mxid: result.mxid || '' });
 			return;
 		}
 
 		// Existing user: keep the current immediate redirect.
-		status = 'Redirecting...';
+		dispatch({ type: 'PROCEED_REDIRECT' });
 		window.location.replace(buildSignInUrl());
 	}
 
 	function failLogin(e: any) {
-		if (e.name === 'NotAllowedError') {
-			error = 'Passkey authentication was cancelled.';
-		} else {
-			error = e.message || 'Passkey authentication failed';
-		}
-		status = 'Not Logged In';
+		const msg =
+			e.name === 'NotAllowedError'
+				? 'Passkey authentication was cancelled.'
+				: e.message || 'Passkey authentication failed';
+		dispatch({ type: 'PASSKEY_FAILED', error: msg });
 		console.error(e);
 	}
 
-	// `forceAll` drives the "use a different passkey" escape hatch: it re-runs
-	// authenticate/start with {"all": true}, forcing usernameless (all keys) even
-	// when a valid siwx_user cookie would otherwise scope the picker to one account.
-	// `chained` marks the call made by handlePasskeyRegister after a successful
-	// registration. That caller already owns `passkeyLoading`, so applying the
-	// re-entrancy guard to it made the auto-sign-in a GUARANTEED no-op: the user
-	// completed a biometric prompt, the credential WAS stored server-side, and then
-	// nothing happened -- same "Sign in" page, no gate, no error, no redirect. Their
-	// only way forward was to guess that "Sign in with Passkey" now worked.
-	// Measured on the served bundle 2026-07-26; present since edff2b2, i.e. this
-	// one-step flow has never completed. The guard still protects every real user
-	// entry point (all of which pass `chained = false`).
-	//
-	// `keyHintSpki` (unified RP sign-up only) is the base64url SPKI of the key just
-	// created; the server uses it to name the right credential for the first prompt.
 	async function handlePasskeySignIn(
 		forceAll = false,
 		chained = false,
 		keyHintSpki: string | null = null,
 		legacy = false
 	) {
-		if (passkeyLoading && !chained) return;
-		passkeyLoading = true;
-		error = null;
-		// Re-running start clears any prior gate so we never show stale gate copy.
-		newUserGate = null;
-		secondRequest = null;
-		status = 'Authenticating with passkey...';
+		if (isPasskeyBusy(ui) && !chained) return;
+		dispatch({ type: 'PASSKEY_START', chained });
 
 		try {
 			const startResp = await fetch('/webauthn/authenticate/start', {
@@ -396,75 +369,56 @@
 			}
 			const options = await startResp.json();
 
-			// Detected-account affordance: present ONLY when the server scoped this
-			// request (valid cookie, not the escape hatch). When unscoped this is
-			// null/absent and the UI shows no account hint.
-			detectedMxid = forceAll ? null : (options.detected_mxid ?? null);
-			linkedPasskeyLogin = options.linked_passkey_login === true;
+			dispatch({
+				type: 'PASSKEY_OPTIONS_RECEIVED',
+				detectedMxid: forceAll ? null : (options.detected_mxid ?? null),
+				linkedPasskeyLogin: options.linked_passkey_login === true,
+			});
 
-			// Discoverable login: the server returns an empty `allowCredentials`, so the
-			// authenticator offers the user's own resident passkeys (not a server-wide
-			// picker). An empty/absent list is a no-op here — never treat it as an error.
 			let requested = decodeRequest(options);
 			const finishResp = await promptAndFinish(requested);
 
-			// The server may ask for one more assertion (a plain re-prompt for a named
-			// credential). Do NOT start it here: the first prompt and the finish request
-			// have used up the click's user activation, and Safari rejects a
-			// credentials.get() without a fresh gesture. Park the request and let the
-			// user start it with a click (continueSecondAssertion).
 			if (finishResp.ok) {
 				const again = await finishResp.clone().json().catch(() => null);
 				if (again && again.need_second_assertion === true && again.options) {
-					secondRequest = decodeRequest(again.options);
-					status = 'One more step: confirm your passkey';
+					dispatch({
+						type: 'PASSKEY_NEED_SECOND_ASSERTION',
+						options: decodeRequest(again.options),
+					});
 					return;
 				}
 			}
 			await completeLogin(requested, finishResp);
 		} catch (e: any) {
 			failLogin(e);
-		} finally {
-			passkeyLoading = false;
 		}
 	}
 
 	// Second assertion of a first visit, started from a fresh click.
 	async function continueSecondAssertion() {
-		const requested = secondRequest;
-		if (!requested || passkeyLoading) return;
-		secondRequest = null;
-		passkeyLoading = true;
-		error = null;
-		status = 'Authenticating with passkey...';
+		if (ui.kind !== 'need_second_assertion') return;
+		const requested = ui.secondRequest;
+		dispatch({ type: 'PASSKEY_CONTINUE_SECOND' });
 		try {
 			await completeLogin(requested, await promptAndFinish(requested));
 		} catch (e: any) {
 			failLogin(e);
-		} finally {
-			passkeyLoading = false;
 		}
 	}
 
 	// New-user gate actions.
 	function confirmNewUser() {
-		newUserGate = null;
-		status = 'Redirecting...';
+		dispatch({ type: 'PROCEED_REDIRECT' });
 		window.location.replace(buildSignInUrl());
 	}
 
 	function gateTryAnother() {
-		// Back to the picker: re-run start usernameless (all keys) so the user can
-		// pick a different passkey. Clears the gate first.
-		newUserGate = null;
 		handlePasskeySignIn(true);
 	}
 
 	async function handlePasskeyRegister() {
-		if (passkeyLoading) return;
-		passkeyLoading = true;
-		error = null;
-		status = 'Registering passkey...';
+		if (isPasskeyBusy(ui)) return;
+		dispatch({ type: 'PASSKEY_REGISTER_START' });
 
 		try {
 			const startResp = await fetch('/webauthn/register/start', {
@@ -491,13 +445,9 @@
 
 			const attestationResponse = (credential as PublicKeyCredential).response as AuthenticatorAttestationResponse;
 
-			// Unified RP (its id is not the host of this page): registration is options
-			// only, nothing is stored and there is no register/finish. The new key's SPKI
-			// goes into the chained sign-in as the hint for the first prompt.
 			if (options.publicKey.rp?.id && options.publicKey.rp.id !== window.location.hostname) {
 				const spki = attestationResponse.getPublicKey?.();
-				status = 'Passkey created. Signing in...';
-				error = null;
+				dispatch({ type: 'PASSKEY_REGISTER_STATUS', status: 'Passkey created. Signing in...' });
 				await handlePasskeySignIn(false, true, spki ? bufferToBase64url(new Uint8Array(spki)) : null);
 				return;
 			}
@@ -521,22 +471,19 @@
 			}
 
 			const result = await finishResp.json();
-			status = `Passkey registered! DID: ${result.did.substring(0, 24)}...`;
-			error = null;
+			dispatch({
+				type: 'PASSKEY_REGISTER_STATUS',
+				status: `Passkey registered! DID: ${result.did.substring(0, 24)}...`,
+			});
 
-			// `chained: true` — we already hold `passkeyLoading`; without it this call
-			// returns immediately and registration dead-ends on an unchanged page.
 			await handlePasskeySignIn(false, true);
 		} catch (e: any) {
-			if (e.name === 'NotAllowedError') {
-				error = 'Passkey registration was cancelled.';
-			} else {
-				error = e.message || 'Passkey registration failed';
-			}
-			status = 'Not Logged In';
+			const msg =
+				e.name === 'NotAllowedError'
+					? 'Passkey registration was cancelled.'
+					: e.message || 'Passkey registration failed';
+			dispatch({ type: 'PASSKEY_FAILED', error: msg });
 			console.error(e);
-		} finally {
-			passkeyLoading = false;
 		}
 	}
 
@@ -559,7 +506,7 @@
 <div class="login-page" class:mounted>
 	<div class="ambient-glow"></div>
 
-	<div class="login-card">
+	<div class="login-card" data-ui-phase={ui.kind}>
 		<div class="card-inner">
 			<!-- Logo area -->
 			<div class="logo-area">

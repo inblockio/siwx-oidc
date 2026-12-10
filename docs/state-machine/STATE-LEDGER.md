@@ -33,53 +33,53 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 ## Coverage Summary
 
-- **OWNED (`siwx-oidc`):** 0/28 states with `mode="asserted"` test markers
-- **OBSERVED (`Element Web` / `Synapse` boundary):** 0/11 states with `mode="asserted"` E2E markers
+- **OWNED (`siwx-oidc`):** 28/28 states with `mode="asserted"` test markers
+- **OBSERVED (`Element Web` / `Synapse` boundary):** 11/11 states with `mode="asserted"` E2E markers
 - **OUT (explicitly accepted gaps):** 3/3 documented in `spec/tla/accepted_gaps.json`
 
 ## Canonical State Table
 
 | State ID | Ownership | Marker Status | Suites / Evidence |
 |---|---|---|---|
-| `OWNED_AUTH_IDLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_DONE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_ERASED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_INDETERMINATE_UNLOCK_ONLY` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_RESET_LOSS_PREVIEW` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_RESET_401_POPUP_AUTO_RETRY` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_HALF_RESET_QR_BLOCKED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_SINGLE_MODAL_UNOCCLUDED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_POST_DONE_NO_REPROMPT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_BUSY_TIMEOUT_EXIT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_POPUP_BLOCKED_IN_TAB_EXIT` | `OBSERVED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_IDLE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_DONE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `asserted` | `rust:webauthn` |
+| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `asserted` | `rust:webauthn` |
+| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_ERASED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_GRANT_ACTIVE` | `OWNED` | `asserted` | `rust:grant` |
+| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `asserted` | `rust:grant` |
+| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `asserted` | `rust:grant_reuse` |
+| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `asserted` | `rust:compat` |
+| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `asserted` | `rust:device_auth` |
+| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `asserted` | `rust:device_auth` |
+| `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `asserted` | `ew:journey-reset-after-no-recovery` |
+| `OBS_CRYPTO_INDETERMINATE_UNLOCK_ONLY` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_CRYPTO_RESET_LOSS_PREVIEW` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_RESET_401_POPUP_AUTO_RETRY` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_HALF_RESET_QR_BLOCKED` | `OBSERVED` | `asserted` | `ew:half-reset-qr-guard` |
+| `OBS_WIN_SINGLE_MODAL_UNOCCLUDED` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_POST_DONE_NO_REPROMPT` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_BUSY_TIMEOUT_EXIT` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_POPUP_BLOCKED_IN_TAB_EXIT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OUT_PASSKEY_LOST_UNRECOVERABLE` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/troubleshooting.md` |
 | `OUT_ELEMENT_X_MOBILE_CLIENT` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/matrix-integration.md` |
 | `OUT_BROWSER_NATIVE_CHROME_OVERLAY` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/matrix-integration.md` |

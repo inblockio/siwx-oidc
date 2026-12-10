@@ -152,6 +152,11 @@ async fn with_enforcement_on_reuse_deletes_the_grant_and_never_the_device() {
         !tombstone(&client, &device_tombstone_key(&user, "DEV1")).await,
         "reuse plants no device tombstone"
     );
+    crate::state::emit_state_marker(
+        crate::state::CanonicalState::OwnedGrantReuseDetected,
+        "rust:grant_reuse",
+        crate::state::MarkerMode::Asserted,
+    );
     assert!(
         is_member(
             &client,

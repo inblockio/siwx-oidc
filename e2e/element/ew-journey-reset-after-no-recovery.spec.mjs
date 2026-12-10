@@ -56,7 +56,7 @@ import { test, expect } from '@playwright/test';
 import { requireElementStack, ELEMENT_URL, MATRIX_URL, SIWX_URL } from './helpers/element.mjs';
 import { loginWalletToTokens } from './helpers/oidc-login.mjs';
 import { makeWallet, injectMockWallet } from '../browser/wallet-helper.mjs';
-import { settle, assertExit } from './helpers/journey.mjs';
+import { settle, assertExit, emitElementState } from './helpers/journey.mjs';
 
 const SERVER_NAME = 'localhost';
 const M = MATRIX_URL.replace(/\/$/, '');
@@ -521,6 +521,8 @@ test('EW-R1: cancel recovery setup → logout → re-login → reset identity �
       `The post-reset default_key has no \`key\` property — this is the empty-object ` +
         `tombstone the fix exists to detect: ${JSON.stringify(s2.default_key_body)}.`,
     ).toBeTruthy();
+
+    emitElementState('OBS_CRYPTO_TOMBSTONE_RECOVERED', 'ew:journey-reset-after-no-recovery');
   } finally {
     await ctx.close().catch(() => {});
   }
