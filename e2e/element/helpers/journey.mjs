@@ -41,12 +41,31 @@ export async function readScreen(page) {
         el.getAttribute('aria-label') ||
         el.getAttribute('title') ||
         '';
+      const isOccluded = (el) => {
+        const r = el.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) {
+          return false;
+        }
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit) return false;
+        return hit !== el && !el.contains(hit) && !hit.contains(el);
+      };
 
+      // Distinguish active interactive dialogs (#mx_Dialog_Container) from Element's
+      // intentional static Settings backdrop (#mx_Dialog_StaticContainer) so
+      // SingleModalMutex catches stacked interactive modals without false positives
+      // when a child confirmation dialog opens from Settings.
+      const activeDialogs = [...document.querySelectorAll('#mx_Dialog_Container .mx_Dialog')].filter(vis);
+      const allDialogs = [...document.querySelectorAll('.mx_Dialog')].filter(vis);
+      const modalCount = activeDialogs.length;
       const appShell = !!document.querySelector('.mx_MatrixChat');
       // With the app shell up the chrome is full of controls and counting them says
       // nothing. Only pre-shell / modal surfaces are interesting.
       const scope =
-        document.querySelector('.mx_Dialog') ||
+        activeDialogs[activeDialogs.length - 1] ||
+        allDialogs[allDialogs.length - 1] ||
         document.querySelector('.mx_CompleteSecurityBody') ||
         document.querySelector('.mx_AuthPage') ||
         (appShell ? null : document.body);
@@ -56,12 +75,18 @@ export async function readScreen(page) {
           ? [...new Set([...scope.querySelectorAll(sel)].filter(filter).map(label).filter(Boolean))].slice(0, 25)
           : [];
 
+      const controlSelector = 'button, [role="button"], a[href], input:not([type=hidden])';
+      const controls = pick(controlSelector, (el) => actionable(el) && !isOccluded(el));
+      const occludedControls = pick(controlSelector, (el) => actionable(el) && isOccluded(el));
+
       return {
         url: location.href,
         appShell,
+        modalCount,
         spinner: !!document.querySelector('.mx_Spinner'),
         headings: [...document.querySelectorAll('h1,h2,h3')].filter(vis).map((h) => h.textContent.trim()).slice(0, 5),
-        controls: pick('button, [role="button"], a[href], input:not([type=hidden])', actionable),
+        controls,
+        occludedControls,
         disabled: pick(
           'button, [role="button"]',
           (el) => vis(el) && (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'),
@@ -73,6 +98,17 @@ export async function readScreen(page) {
 }
 
 export const hasExit = (s) => !!s && !s.error && (s.appShell || (s.controls || []).length > 0);
+
+/**
+ * Emit a canonical TLA+ state-machine coverage marker (`##STATE##`) when
+ * `SIWX_EMIT_STATE_MARKERS=1` is set in the environment.
+ */
+export function emitElementState(stateId, suite, mode = 'asserted') {
+  if (process.env.SIWX_EMIT_STATE_MARKERS === '1') {
+    // eslint-disable-next-line no-console
+    console.log(`##STATE## ${JSON.stringify({ state: stateId, suite, mode })}`);
+  }
+}
 
 /**
  * Poll until the screen offers an exit, then return it, logging one line per
@@ -92,8 +128,9 @@ export async function settle(page, label, { budgetMs = 30_000, intervalMs = 2_00
   // eslint-disable-next-line no-console
   console.log(
     `[JOURNEY] ${String(label).padEnd(34)} ${verdict.padEnd(9)} ` +
-      `shell=${s.appShell} headings=${JSON.stringify(s.headings)} ` +
+      `shell=${s.appShell} modals=${s.modalCount ?? 0} headings=${JSON.stringify(s.headings)} ` +
       `controls=${JSON.stringify(s.controls)}` +
+      ((s.occludedControls || []).length ? ` occluded=${JSON.stringify(s.occludedControls)}` : '') +
       ((s.disabled || []).length ? ` disabledControls=${JSON.stringify(s.disabled)}` : ''),
   );
   return { ...s, label, verdict };
@@ -102,10 +139,26 @@ export async function settle(page, label, { budgetMs = 30_000, intervalMs = 2_00
 export function assertExit(s) {
   expect(
     s.verdict,
-    `DEAD END at "${s.label}" — the user has no enabled control and no app shell after the ` +
-      `settle budget.\n  url: ${s.url}\n  headings: ${JSON.stringify(s.headings)}\n` +
+    `DEAD END at "${s.label}" — the user has no enabled unoccluded control and no app shell after the ` +
+      `settle budget.\n  url: ${s.url}\n  modals: ${s.modalCount ?? 0}\n  headings: ${JSON.stringify(s.headings)}\n` +
+      `  occluded controls: ${JSON.stringify(s.occludedControls || [])}\n` +
       `  disabled-but-visible controls: ${JSON.stringify(s.disabled)}\n  body: ${s.body}\n` +
       `  This is the product invariant: a user must always be able to act. Do not resolve this ` +
       `by widening the budget — name the missing transition.`,
   ).toBe('EXIT');
+}
+
+/**
+ * Assert ClientWindow.tla single-modal & unoccluded top-control invariants
+ * (I-W1 SingleModalMutex, I-W2 TopControlUnoccluded).
+ */
+export function assertSingleModalUnoccluded(s) {
+  expect(
+    s.modalCount ?? 0,
+    `STACKED MODALS at "${s.label}": modalCount=${s.modalCount} (expected <= 1).`,
+  ).toBeLessThanOrEqual(1);
+  expect(
+    s.occludedControls || [],
+    `OCCLUDED CONTROLS at "${s.label}": ${JSON.stringify(s.occludedControls || [])}`,
+  ).toEqual([]);
 }

@@ -704,4 +704,5 @@ jobs:
             --tla-jar "$RUNNER_TEMP/tla2tools.jar" \
             --markers "$RUNNER_TEMP/markers/owned-markers.log" \
             --enforce-owned \
+            --enforce-observed \
             --check-clean

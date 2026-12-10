@@ -34,7 +34,7 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 ## Coverage Summary
 
 - **OWNED (`siwx-oidc`):** 28/28 states with `mode="asserted"` test markers
-- **OBSERVED (`Element Web` / `Synapse` boundary):** 0/11 states with `mode="asserted"` E2E markers
+- **OBSERVED (`Element Web` / `Synapse` boundary):** 11/11 states with `mode="asserted"` E2E markers
 - **OUT (explicitly accepted gaps):** 3/3 documented in `spec/tla/accepted_gaps.json`
 
 ## Canonical State Table
@@ -69,17 +69,17 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `asserted` | `rust:account` |
 | `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `asserted` | `rust:device_auth` |
 | `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `asserted` | `rust:device_auth` |
-| `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_INDETERMINATE_UNLOCK_ONLY` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_RESET_LOSS_PREVIEW` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_RESET_401_POPUP_AUTO_RETRY` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_CRYPTO_HALF_RESET_QR_BLOCKED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_SINGLE_MODAL_UNOCCLUDED` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_POST_DONE_NO_REPROMPT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_BUSY_TIMEOUT_EXIT` | `OBSERVED` | `unwatched` | pending test instrumentation |
-| `OBS_WIN_POPUP_BLOCKED_IN_TAB_EXIT` | `OBSERVED` | `unwatched` | pending test instrumentation |
+| `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `asserted` | `ew:journey-reset-after-no-recovery` |
+| `OBS_CRYPTO_INDETERMINATE_UNLOCK_ONLY` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_CRYPTO_RESET_LOSS_PREVIEW` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_RESET_401_POPUP_AUTO_RETRY` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
+| `OBS_CRYPTO_HALF_RESET_QR_BLOCKED` | `OBSERVED` | `asserted` | `ew:half-reset-qr-guard` |
+| `OBS_WIN_SINGLE_MODAL_UNOCCLUDED` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_POST_DONE_NO_REPROMPT` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_BUSY_TIMEOUT_EXIT` | `OBSERVED` | `asserted` | `ew:window-occlusion` |
+| `OBS_WIN_POPUP_BLOCKED_IN_TAB_EXIT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OUT_PASSKEY_LOST_UNRECOVERABLE` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/troubleshooting.md` |
 | `OUT_ELEMENT_X_MOBILE_CLIENT` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/matrix-integration.md` |
 | `OUT_BROWSER_NATIVE_CHROME_OVERLAY` | `OUT` | `accepted_gap` | owner: Tim Bansemer; runbook: `docs/matrix-integration.md` |
