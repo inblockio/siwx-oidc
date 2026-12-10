@@ -62,6 +62,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
 
       - name: Build
         run: cargo build --workspace
@@ -87,12 +93,40 @@ jobs:
       # d5 needs NOTHING — it dials a TEST-NET-1 (RFC 5737) address and asserts the
       # connect timeout is honoured, and passes here in ~2s — so it is promotable
       # and should be promoted the next time `src/synapse_client.rs` is touched.
-      - name: Test
+      - name: Test (with canonical state markers)
         env:
           SIWX_TEST_REDIS_URL: redis://localhost:6379
           SIWX_TEST_REQUIRE_REDIS: "1"
           MIGRATION_TEST_REDIS_URL: redis://localhost:6398
-        run: cargo test --workspace
+          SIWX_EMIT_STATE_MARKERS: "1"
+        run: |
+          set -o pipefail
+          cargo test --workspace -- --nocapture 2>&1 | tee "$RUNNER_TEMP/rust-test.log"
+          grep -E '(##|\\#\\#)STATE(##|\\#\\#)' "$RUNNER_TEMP/rust-test.log" > "$RUNNER_TEMP/owned-markers.log"
+
+      - name: Login UI unit tests (with canonical state markers)
+        working-directory: js/ui
+        env:
+          SIWX_EMIT_STATE_MARKERS: "1"
+        run: |
+          set -o pipefail
+          npm ci --no-audit --no-fund
+          npm test 2>&1 | tee "$RUNNER_TEMP/js-test.log"
+          grep -E '(##|\\#\\#)STATE(##|\\#\\#)' "$RUNNER_TEMP/js-test.log" >> "$RUNNER_TEMP/owned-markers.log"
+
+      - name: Enforce OWNED state-machine coverage (28/28)
+        run: |
+          python3 scripts/check-tla-ledger.py \
+            --markers-only \
+            --markers "$RUNNER_TEMP/owned-markers.log" \
+            --enforce-owned
+
+      - name: Upload OWNED state markers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: owned-state-markers
+          path: ${{ runner.temp }}/owned-markers.log
+          retention-days: 1
 
   # ---------------------------------------------------------------------------
   # The container image, built and never pushed, so a pull request meets every
@@ -627,3 +661,48 @@ jobs:
             /tmp/siwx-oidc.log
             /tmp/synapse-mock.log
           if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Formal TLA+ state-machine model check (TLC) + canonical state ledger gate.
+  # Runs all five positive models (deadlock freedom + safety + liveness) and
+  # five negative-control LegacyMode=TRUE bug reproductions in < 60 s, then
+  # verifies docs/state-machine/STATE-LEDGER.md matches spec/tla/Types.tla.
+  # Needs no secrets, so fork PRs run it in full.
+  # ---------------------------------------------------------------------------
+  tla-model-check:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
+
+      - name: Download OWNED state markers from build job
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: owned-state-markers
+          path: ${{ runner.temp }}/markers
+
+      - name: Download and verify pinned tla2tools.jar (v1.8.0)
+        run: |
+          java -version
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $RUNNER_TEMP/tla2tools.jar" \
+            | sha256sum -c -
+
+      - name: Ledger script unit tests
+        run: python3 -m unittest scripts/test_check_tla_ledger.py
+
+      - name: Run TLC positive models, negative controls and ledger check
+        run: |
+          python3 scripts/check-tla-ledger.py \
+            --tla-jar "$RUNNER_TEMP/tla2tools.jar" \
+            --markers "$RUNNER_TEMP/markers/owned-markers.log" \
+            --enforce-owned \
+            --enforce-observed \
+            --check-clean

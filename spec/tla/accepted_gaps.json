@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "approved_by": "Tim Bansemer (2026-12-09 Q1-Q7 ruling)",
+  "accepted_gaps": {
+    "OUT_PASSKEY_LOST_UNRECOVERABLE": {
+      "owner": "Tim Bansemer",
+      "reason": "siwx-oidc has no passwords; standalone passkey loss without wallet or second device is an intentional unrecoverable terminal while passkey-recovery work stays parked (Q2).",
+      "runbook": "docs/troubleshooting.md"
+    },
+    "OUT_ELEMENT_X_MOBILE_CLIENT": {
+      "owner": "Tim Bansemer",
+      "reason": "Element X iOS/Android native WebView, QR scan, and invalid_scope client handling sit outside Linux Chromium E2E and are qualified manually per release.",
+      "runbook": "docs/matrix-integration.md"
+    },
+    "OUT_BROWSER_NATIVE_CHROME_OVERLAY": {
+      "owner": "Tim Bansemer",
+      "reason": "OS/browser native WebAuthn and wallet sheets sit outside DOM visibility; mitigated by explicit user-gesture confirmation before second assertion (PR #48).",
+      "runbook": "docs/matrix-integration.md"
+    }
+  }
+}

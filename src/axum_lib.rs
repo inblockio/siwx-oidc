@@ -1177,16 +1177,18 @@ async fn webauthn_authenticate_finish(
 
 async fn webauthn_link_start(
     State(state): State<AppState>,
-    TypedHeader(cookies): TypedHeader<headers::Cookie>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
 ) -> Result<Json<CreationChallengeResponse>, CustomError> {
-    let session_id = cookies
-        .get(SESSION_COOKIE_NAME)
-        .ok_or_else(|| CustomError::BadRequest("Session cookie not found".to_string()))?;
+    let (cookies, session_id) = login_session(cookies)?;
+    let session_id = session_id.as_str();
     let session = state
         .redis_client
         .get_session(session_id.to_string())
         .await?
-        .ok_or_else(|| CustomError::BadRequest("Session not found".to_string()))?;
+        .ok_or(CustomError::Coded {
+            status: 400,
+            code: "login_session_expired",
+        })?;
 
     // Verify the siwx cookie to prove DID ownership.
     let primary_did = oidc::verify_siwx_cookie(
@@ -1197,6 +1199,14 @@ async fn webauthn_link_start(
     )?;
     // M6: a guest DID never links a passkey through a signature.
     oidc::refuse_guest_did(&state.redis_client, &primary_did).await?;
+    // AuthIdentity.tla (NoLinkToDeadAccount): never link a passkey to a
+    // deactivated or erased account (closes 2026-08-02 dead-account link gap).
+    wa::reject_if_dead_account_for_link(
+        state.synapse_client.as_deref(),
+        &state.redis_client,
+        &primary_did,
+    )
+    .await?;
 
     let ccr = wa::link_start(
         &state.webauthn,
@@ -1211,16 +1221,15 @@ async fn webauthn_link_start(
 
 async fn webauthn_link_finish(
     State(state): State<AppState>,
-    TypedHeader(cookies): TypedHeader<headers::Cookie>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
     Json(reg_response): Json<RegisterPublicKeyCredential>,
 ) -> Result<Json<wa::LinkFinishResponse>, CustomError> {
-    let session_id = cookies
-        .get(SESSION_COOKIE_NAME)
-        .ok_or_else(|| CustomError::BadRequest("Session cookie not found".to_string()))?;
-    let resp = wa::link_finish(
+    let (_, session_id) = login_session(cookies)?;
+    let resp = wa::link_finish_guarded(
         &state.webauthn,
         &state.redis_client,
-        session_id,
+        state.synapse_client.as_deref(),
+        &session_id,
         reg_response,
     )
     .await?;

@@ -43,7 +43,7 @@ if [ -n "${QUALIFY_STATE_DIR:-}" ]; then
   extra+=(-e "QUALIFY_STATE_DIR=$QUALIFY_STATE_DIR")
 fi
 # Names only: podman reads each value from this environment, so no value is on a command line.
-vars=$(compgen -e | grep -E '^(T2_[A-Z0-9_]+|EW_[A-Z0-9_]+|E2E_STRICT_SKIPS|MAS_SHARED_SECRET)$' || true)
+vars=$(compgen -e | grep -E '^(T2_[A-Z0-9_]+|EW_[A-Z0-9_]+|E2E_STRICT_SKIPS|MAS_SHARED_SECRET|SIWX_EMIT_STATE_MARKERS)$' || true)
 for v in $vars; do extra+=(-e "$v"); done
 # Writable EW_* directories first, so a read-only mount for a file's directory never takes their place.
 for v in $vars; do

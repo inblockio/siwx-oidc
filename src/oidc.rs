@@ -8536,6 +8536,11 @@ mod sign_in_deactivation_order_tests {
         // No Synapse call at all: no upsert, no cross-signing reset arm, and the refusal
         // precedes the deactivation gate.
         assert!(log.is_empty(), "no homeserver call: {log:?}");
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthRefusedDeletedDevice,
+            "rust:oidc",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     #[tokio::test]
@@ -8924,6 +8929,11 @@ mod sign_in_deactivation_order_tests {
         assert!(
             log.iter().any(|l| l.ends_with("/upsert_device")),
             "the upsert was tried: {log:?}"
+        );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthUpsertUnavailable,
+            "rust:oidc",
+            siwx_oidc::state::MarkerMode::Asserted,
         );
     }
 
@@ -11475,6 +11485,11 @@ mod client_binding_tests {
             "invalid_grant",
             "the code is redeemed once"
         );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedGrantCodePeekedFault,
+            "rust:oidc",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     /// Every accepted use of a dynamic client restores its lifetime, and only the client
@@ -13282,6 +13297,11 @@ mod generic_client_tests {
             published_the_did_field_of(&log, &localpart_for(DID)),
             "{log:?}"
         );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthCodeIssued,
+            "rust:oidc",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
     }
 
     #[tokio::test]
@@ -13308,6 +13328,11 @@ mod generic_client_tests {
         assert!(
             published_the_did_field_of(&log, &localpart_for(DID)),
             "{log:?}"
+        );
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAuthCodeIssued,
+            "rust:oidc",
+            siwx_oidc::state::MarkerMode::Asserted,
         );
     }
 
