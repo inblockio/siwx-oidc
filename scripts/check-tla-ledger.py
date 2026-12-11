@@ -46,6 +46,7 @@ POSITIVE_MODELS: List[Tuple[str, str, str]] = [
     ("GrantDevice.tla", "MC_GrantDevice.cfg", "SM4 OAuth code, Lua grant rotation & SS4 device lifecycle"),
     ("CryptoResetQR.tla", "MC_CryptoResetQR.cfg", "SM3+SM5 Cross-signing, 4S tombstone, reset & QR linking"),
     ("ClientWindow.tla", "MC_ClientWindow.cfg", "SM6 Client modal stack, popup, OS overlays & busy timeout"),
+    ("SessionDetails.tla", "MC_SessionDetails.cfg", "SM7 /account session details, dual-RP passkey re-auth & navigation"),
     ("SystemFlow.tla", "SystemFlow.cfg", "End-to-end synchronized composition & AlwaysRecoverable"),
 ]
 
@@ -74,6 +75,12 @@ NEGATIVE_CONTROLS: List[Tuple[str, str, List[str], str]] = [
         "Legacy_WindowWedge.cfg",
         ["WindowInvariants", "SingleModalMutex", "TopControlUnoccluded", "NoWedgedBusy"],
         "Reproduces stacked-modal occlusion and Phase.Busy timeout wedge",
+    ),
+    (
+        "SessionDetails.tla",
+        "Legacy_AccountWrongRpId.cfg",
+        ["UnifiedKeyReachableInTwoRp", "NoSignalUnknownOnUnifiedRp"],
+        "Reproduces 5bb8957 /account host-RP passkey & unguarded signalUnknownCredential",
     ),
     (
         "SystemFlow.tla",

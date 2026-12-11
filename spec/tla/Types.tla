@@ -17,7 +17,7 @@ ELEMENT_WEB_TAG == "v1.12.35"
 SYNAPSE_TAG == "v1.165.0"
 
 \* ---------------------------------------------------------------------------
-\* Canonical State IDs (42 total: 28 OWNED, 11 OBSERVED, 3 OUT)
+\* Canonical State IDs (53 total: 39 OWNED, 11 OBSERVED, 3 OUT)
 \* ---------------------------------------------------------------------------
 
 \* @type: Set(Str);
@@ -44,6 +44,18 @@ OwnedStateIds == {
     "OWNED_ACCT_RESET_UNCONFIRMED",
     "OWNED_ACCT_DEACTIVATED",
     "OWNED_ACCT_ERASED",
+    \* SM7: /account session details, dual-RP passkey re-auth & navigation
+    "OWNED_ACCT_PASSKEY_UNIFIED_START",
+    "OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION",
+    "OWNED_ACCT_PASSKEY_LEGACY_FALLBACK",
+    "OWNED_ACCT_MENU",
+    "OWNED_ACCT_PROFILE",
+    "OWNED_ACCT_DEVICES_LIST",
+    "OWNED_ACCT_DEVICE_VIEW",
+    "OWNED_ACCT_DEVICE_DELETE_CONFIRM",
+    "OWNED_ACCT_DEVICE_DELETED",
+    "OWNED_ACCT_SIGNED_OUT",
+    "OWNED_ACCT_SESSION_EXPIRED_401",
     \* SM4: OAuth code, Lua grant rotation, Synapse device & SS4 flags
     "OWNED_GRANT_CODE_PEEKED_FAULT",
     "OWNED_GRANT_ACTIVE",

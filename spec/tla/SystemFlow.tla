@@ -17,7 +17,7 @@ CONSTANT
 
 VARIABLES
     \* @type: Str;
-    stage,             \* "Auth" | "Grant" | "Crypto" | "Reset" | "QR" | "Shell" | "TerminalClean"
+    stage,             \* "Auth" | "Grant" | "Crypto" | "Reset" | "QR" | "Shell" | "AccountManage" | "TerminalClean"
     \* @type: Str;
     accountState,      \* AccountStates
     \* @type: Str;
@@ -41,7 +41,7 @@ sysVars == <<stage, accountState, deviceState, grantState, pubXs, priv4S,
              modal, popupState, qrOutcome, lastCanonicalId>>
 
 SysTypeOK ==
-    /\ stage \in {"Auth", "Grant", "Crypto", "Reset", "QR", "Shell", "TerminalClean"}
+    /\ stage \in {"Auth", "Grant", "Crypto", "Reset", "QR", "Shell", "AccountManage", "TerminalClean"}
     /\ accountState \in AccountStates
     /\ deviceState \in {"None", "Active", "Deleted"}
     /\ grantState \in {"None", "Active", "RotatedUnused", "Revoked"}
@@ -209,6 +209,32 @@ SignOutCleanly ==
     /\ lastCanonicalId' = "OWNED_GRANT_REVOKED_DEVICE_DELETED"
     /\ UNCHANGED <<accountState, pubXs, priv4S, qrOutcome>>
 
+\* ---- Stage 5: /account Session Details & Device Revocation (SM7) ----
+
+OpenAccountSessionDetails ==
+    /\ stage = "Shell"
+    /\ deviceState = "Active"
+    /\ accountState = "Active"
+    /\ stage' = "AccountManage"
+    /\ lastCanonicalId' = "OWNED_ACCT_DEVICE_VIEW"
+    /\ UNCHANGED <<accountState, deviceState, grantState, pubXs, priv4S, modal, popupState, qrOutcome>>
+
+AccountReturnToShell ==
+    /\ stage = "AccountManage"
+    /\ stage' = "Shell"
+    /\ lastCanonicalId' = "OWNED_ACCT_MENU"
+    /\ UNCHANGED <<accountState, deviceState, grantState, pubXs, priv4S, modal, popupState, qrOutcome>>
+
+AccountDeleteDeviceAndSignOut ==
+    /\ stage = "AccountManage"
+    /\ grantState' = "Revoked"
+    /\ deviceState' = "Deleted"
+    /\ modal' = "None"
+    /\ popupState' = "Closed"
+    /\ stage' = "TerminalClean"
+    /\ lastCanonicalId' = "OWNED_ACCT_DEVICE_DELETED"
+    /\ UNCHANGED <<accountState, pubXs, priv4S, qrOutcome>>
+
 SysTerminalStutter ==
     /\ stage = "TerminalClean"
     /\ UNCHANGED sysVars
@@ -228,6 +254,9 @@ SysNext ==
     \/ LegacyHalfResetEscape
     \/ AttemptQrLinkFromShell
     \/ SignOutCleanly
+    \/ OpenAccountSessionDetails
+    \/ AccountReturnToShell
+    \/ AccountDeleteDeviceAndSignOut
     \/ SysTerminalStutter
 
 \* ---- Global Cross-Layer Safety Invariants ----
@@ -263,7 +292,8 @@ SysSpec ==
     /\ [][SysNext]_sysVars
     /\ WF_sysVars(AuthSucceedsProvisionDevice \/ AuthRefusedDead \/ AuthExpiredRedirect
                   \/ EnterCryptoCheck \/ FirstDeviceSetupDone \/ VerifyWithRecoveryKey
-                  \/ ResetPopupAutoRetry \/ ResetManualInTabRetry \/ SignOutCleanly)
+                  \/ ResetPopupAutoRetry \/ ResetManualInTabRetry \/ SignOutCleanly
+                  \/ AccountReturnToShell \/ AccountDeleteDeviceAndSignOut)
 
 AlwaysRecoverable == <>(stage \in {"Shell", "TerminalClean"})
 
