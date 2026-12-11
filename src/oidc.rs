@@ -1530,7 +1530,11 @@ async fn token_device_code(
             // is armed and issues nothing; the claim is released, so the still-approved code
             // is redeemed by a later poll once the homeserver is back (the code expires as
             // usual otherwise). Flag 2 off keeps today's warning.
-            let (dev_id, created_device) = match provision_synapse_device_with(
+            // Clear any lingering plain-link guest retry fence before and after ordinary
+            // member provisioning so a subsequent link-guest attempt can never mistake
+            // this member account for its own half-created retry.
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
+            let provision_result = provision_synapse_device_with(
                 &did,
                 &resolved,
                 synapse_client,
@@ -1540,8 +1544,9 @@ async fn token_device_code(
                 Some(&publication),
                 config.refuse_deleted_device_ids,
             )
-            .await
-            {
+            .await;
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
+            let (dev_id, created_device) = match provision_result {
                 Ok(Some(device)) => (device.id, device.created),
                 Ok(None) => (resolve_device_id(proposed_device_id.as_deref()), false),
                 Err(()) => {
@@ -2694,95 +2699,191 @@ fn redirect_uri_domain(redirect_uri: &RedirectUrl) -> String {
 /// of server time, so a client cannot mint a long-lived guest sign-in signature.
 const LINK_GUEST_MAX_EXPIRY_SECS: i64 = 3600;
 
-/// Extract the CAIP-122 statement line strictly by position from a `\n`-normalized
-/// message:
-/// - Line 0: non-empty header (`... wants you to sign in ...:`)
-/// - Line 1: non-empty address/key
-/// - Line 2: `""` (empty)
-/// - Line 3: `<statement>` (single non-empty line, must not start with `URI: `)
-/// - Line 4: `""` (empty)
-/// - Line 5: starts with `URI: `
-fn extract_caip122_statement(normalized: &str) -> Option<&str> {
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    if lines.len() < 6 {
-        return None;
-    }
-    let header = lines[0];
-    if header.is_empty() || !header.contains(" wants you to sign in ") || !header.ends_with(':') {
-        return None;
-    }
-    if lines[1].is_empty() || !lines[2].is_empty() {
-        return None;
-    }
-    let statement = lines[3];
-    if statement.is_empty() || statement.starts_with("URI: ") {
-        return None;
-    }
-    if !lines[4].is_empty() || !lines[5].starts_with("URI: ") {
-        return None;
-    }
-    Some(statement)
+/// Returns `true` if a CAIP-122 line looks like a plain-link guest statement
+/// (ends with `" as a guest."` or `" as a guest"`, case-insensitive, trimmed).
+fn is_guest_like_statement_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.ends_with(" as a guest.") || lower.ends_with(" as a guest")
 }
 
-/// Detect whether a Path B CAIP-122 message carries the signed plain-link guest
-/// statement for `expected_domain`.
+/// Detect whether a Path B CAIP-122 message carries any guest-like statement line
+/// before `URI: ` (or at line 3 before `Resources:`), excluding lines at or after
+/// `Resources:`.
 ///
-/// - Exact positional match `"You are signing in to {expected_domain} as a guest."`
-///   -> `Ok(true)`.
-/// - A positional statement ending with `" as a guest."` (or `" as a guest"`,
-///   case-insensitive) that does not match `expected_domain` -> `Err(BadRequest)`,
-///   never silently falling through to an untagged member sign-in.
-/// - Any other statement or absent statement (including anything inside `Resources:`)
-///   -> `Ok(false)`.
-fn detect_link_guest_statement(message: &str, expected_domain: &str) -> Result<bool, CustomError> {
+/// Any message for which this returns `true` MUST pass every strict structural check in
+/// [`validate_link_guest_caip122`] or fail with `BadRequest` — it must NEVER silently
+/// fall through to an untagged member sign-in.
+fn message_has_link_guest_statement(message: &str) -> bool {
     let normalized = message.replace("\r\n", "\n");
-    let Some(statement) = extract_caip122_statement(&normalized) else {
-        return Ok(false);
-    };
-    let expected = format!("You are signing in to {expected_domain} as a guest.");
-    if statement == expected {
-        return Ok(true);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let resources_idx = lines
+        .iter()
+        .position(|l| *l == "Resources:")
+        .unwrap_or(lines.len());
+    let pre_uri_end = lines[..resources_idx]
+        .iter()
+        .position(|l| l.starts_with("URI: "))
+        .unwrap_or(resources_idx);
+    if lines[..pre_uri_end]
+        .iter()
+        .any(|l| is_guest_like_statement_line(l))
+    {
+        return true;
     }
-    let lower = statement.trim().to_ascii_lowercase();
-    if lower.ends_with(" as a guest.") || lower.ends_with(" as a guest") {
+    // Catch a guest-like statement placed at line 3 even if a stray `URI: ` line
+    // appeared earlier (still excluding `Resources:` and everything after it).
+    resources_idx > 3 && is_guest_like_statement_line(lines[3])
+}
+
+/// Strictly validate the full CAIP-122 structure of a plain-link guest sign-in message:
+/// - `lines[0]`: starts with `"{expected_domain} wants you to sign in "` and ends with `':'`
+///   (no trailing whitespace)
+/// - `lines[1]`: exact `did` or bare key id (`did.strip_prefix("did:key:")`)
+/// - `lines[2]`: `""`
+/// - `lines[3]`: exact `"You are signing in to {expected_domain} as a guest."`
+/// - `lines[4]`: `""`
+/// - `lines[5]`: `"URI: <url>"` parsing equal to `redirect_url`
+/// - Header fields (`lines[5..resources_idx]`):
+///   - no duplicate `URI:`
+///   - exactly one `Nonce:` (and none after `Resources:`), value equal to `expected_nonce`
+///   - exactly one `Expiration Time:` (and none after `Resources:`), valid RFC3339,
+///     `now - 120s < exp <= now + 3600s`
+/// - `Resources:` section contains `- <uri>` parsing equal to `redirect_url`
+fn validate_link_guest_caip122(
+    message: &str,
+    expected_domain: &str,
+    did: &str,
+    redirect_url: &Url,
+    expected_nonce: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), CustomError> {
+    let normalized = message.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.len() < 6 {
+        return Err(CustomError::BadRequest(
+            "Malformed guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let expected_header_prefix = format!("{expected_domain} wants you to sign in ");
+    if !lines[0].starts_with(&expected_header_prefix) || !lines[0].ends_with(':') {
+        return Err(CustomError::BadRequest(
+            "Invalid header domain in guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let bare_key = did.strip_prefix("did:key:").filter(|k| !k.is_empty());
+    let line1_matches = !lines[1].is_empty() && (lines[1] == did || bare_key == Some(lines[1]));
+    if !line1_matches {
+        return Err(CustomError::BadRequest(
+            "Key mismatch in guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    if !lines[2].is_empty() {
+        return Err(CustomError::BadRequest(
+            "Malformed guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let expected_statement = format!("You are signing in to {expected_domain} as a guest.");
+    if lines[3] != expected_statement {
         return Err(CustomError::BadRequest(
             "Guest statement domain mismatch in CAIP-122 message".to_string(),
         ));
     }
-    Ok(false)
-}
 
-/// Enforce the mandatory, single, bounded `Expiration Time` for plain-link guest
-/// CAIP-122 sign-ins:
-/// - count == 0 -> `BadRequest("Guest sign-in requires an Expiration Time")`
-/// - count > 1  -> `BadRequest("Duplicate Expiration Time in CAIP-122 message")`
-/// - valid RFC3339 timestamp
-/// - lower bound: reject if `now - 120s >= exp`
-/// - upper bound: reject if `exp > now + 3600s`
-fn enforce_link_guest_expiration(
-    message: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<(), CustomError> {
-    let normalized = message.replace("\r\n", "\n");
-    let mut exp_lines = normalized
-        .split('\n')
+    if !lines[4].is_empty() {
+        return Err(CustomError::BadRequest(
+            "Malformed guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let Some(raw_uri) = lines[5].strip_prefix("URI: ") else {
+        return Err(CustomError::BadRequest(
+            "Missing or malformed URI in guest sign-in CAIP-122 message".to_string(),
+        ));
+    };
+    if raw_uri.is_empty() || raw_uri != raw_uri.trim() {
+        return Err(CustomError::BadRequest(
+            "Invalid URI in guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+    let parsed_uri = Url::parse(raw_uri).map_err(|_| {
+        CustomError::BadRequest("Invalid URI in guest sign-in CAIP-122 message".to_string())
+    })?;
+    if &parsed_uri != redirect_url {
+        return Err(CustomError::BadRequest(
+            "URI mismatch in guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let Some(resources_idx) = lines.iter().position(|l| *l == "Resources:") else {
+        return Err(CustomError::BadRequest(
+            "Missing Resources section in guest sign-in CAIP-122 message".to_string(),
+        ));
+    };
+    if resources_idx <= 5 {
+        return Err(CustomError::BadRequest(
+            "Malformed guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+    let header_fields = &lines[5..resources_idx];
+    let post_resources = &lines[resources_idx + 1..];
+
+    if header_fields[1..].iter().any(|l| l.starts_with("URI:")) {
+        return Err(CustomError::BadRequest(
+            "Duplicate URI in guest sign-in CAIP-122 message".to_string(),
+        ));
+    }
+
+    let mut nonce_lines = header_fields
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("Nonce:"));
+    let Some(nonce_line) = nonce_lines.next() else {
+        return Err(CustomError::BadRequest(
+            "Guest sign-in requires a Nonce".to_string(),
+        ));
+    };
+    if nonce_lines.next().is_some() || post_resources.iter().any(|l| l.starts_with("Nonce:")) {
+        return Err(CustomError::BadRequest(
+            "Duplicate Nonce in CAIP-122 message".to_string(),
+        ));
+    }
+    let Some(raw_nonce) = nonce_line.strip_prefix("Nonce: ") else {
+        return Err(CustomError::BadRequest(
+            "Invalid Nonce format in CAIP-122 message".to_string(),
+        ));
+    };
+    if raw_nonce != expected_nonce {
+        return Err(CustomError::BadRequest("Nonce mismatch".to_string()));
+    }
+
+    let mut exp_lines = header_fields
+        .iter()
+        .copied()
         .filter(|l| l.starts_with("Expiration Time:"));
-    let Some(first) = exp_lines.next() else {
+    let Some(first_exp) = exp_lines.next() else {
         return Err(CustomError::BadRequest(
             "Guest sign-in requires an Expiration Time".to_string(),
         ));
     };
-    if exp_lines.next().is_some() {
+    if exp_lines.next().is_some()
+        || post_resources
+            .iter()
+            .any(|l| l.starts_with("Expiration Time:"))
+    {
         return Err(CustomError::BadRequest(
             "Duplicate Expiration Time in CAIP-122 message".to_string(),
         ));
     }
-    let Some(raw) = first.strip_prefix("Expiration Time: ") else {
+    let Some(raw_exp) = first_exp.strip_prefix("Expiration Time: ") else {
         return Err(CustomError::BadRequest(
             "Invalid Expiration Time format in CAIP-122 message".to_string(),
         ));
     };
-    let exp = chrono::DateTime::parse_from_rfc3339(raw.trim())
+    let exp = chrono::DateTime::parse_from_rfc3339(raw_exp)
         .map_err(|e| CustomError::BadRequest(format!("Invalid Expiration Time: {e}")))?
         .with_timezone(&Utc);
     if now - chrono::Duration::seconds(CAIP122_EXPIRY_SKEW_SECS) >= exp {
@@ -2795,6 +2896,17 @@ fn enforce_link_guest_expiration(
             "Guest sign-in Expiration Time exceeds maximum lifetime".to_string(),
         ));
     }
+
+    let has_redirect_resource = post_resources
+        .iter()
+        .take_while(|l| l.starts_with("- "))
+        .any(|l| Url::parse(l[2..].trim()).ok().as_ref() == Some(redirect_url));
+    if !has_redirect_resource {
+        return Err(CustomError::BadRequest(
+            "Missing or mismatched resource in CAIP-122 message".to_string(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -3644,10 +3756,30 @@ async fn provision_synapse_device_with(
     }))
 }
 
+/// Best-effort invalidation of any lingering `link_guest:acct_checked` retry fence
+/// whenever an ordinary (non-link-guest) sign-in provisions or touches a Synapse account.
+/// Clearing both the resolved localpart and the modern localpart (when different) ensures
+/// a subsequent link-guest attempt can never mistake a newly created member account for
+/// its own half-made retry.
+async fn clear_link_guest_acct_checked_for_member(
+    db_client: &DBClientType,
+    did: &str,
+    localpart: &str,
+) {
+    let _ = db_client.clear_link_guest_acct_checked(localpart).await;
+    let modern = siwx_oidc::mxid::localpart_for(did);
+    if modern != localpart {
+        let _ = db_client.clear_link_guest_acct_checked(&modern).await;
+    }
+}
+
 /// Fail-closed provisioning for a plain-link meeting guest
 /// (`user_type = io.inblock.link_guest`).
 ///
 /// Kept deliberately separate from [`provision_synapse_account`]:
+/// - Serialized per localpart via `link_guest:prov_lock:{localpart}` (`SET NX EX 30`) so
+///   concurrent tabs never race on account creation and concurrent `/guest/redeem` calls
+///   see the lock atomically in Redis and refuse with `did_in_use`.
 /// - `user_type` is written ONLY at account creation (or on retry of this server's own
 ///   half-created account guarded by `link_guest:acct_checked:{localpart}`), strictly
 ///   BEFORE any device is upserted and BEFORE any authorization code is issued.
@@ -3655,8 +3787,8 @@ async fn provision_synapse_device_with(
 ///   admin/appservice account, or account with another `user_type` (such as
 ///   `io.inblock.guest`) is refused with an `access_denied` authorization redirect so the
 ///   client forgets the stale guest keypair and starts fresh.
-/// - Any missing homeserver config or upstream/Redis fault fails closed with a
-///   `temporarily_unavailable` authorization redirect and issues no code.
+/// - Any missing homeserver config, lock contention, or upstream/Redis fault fails closed
+///   with a `temporarily_unavailable` authorization redirect and issues no code.
 #[allow(clippy::too_many_arguments)]
 async fn provision_link_guest(
     did: &str,
@@ -3720,168 +3852,218 @@ async fn provision_link_guest(
     let localpart = resolved.localpart;
     let alias = siwx_oidc::alias::alias_for(did);
 
-    let existing = match synapse.admin_get_user(&localpart, server_name).await {
-        Ok(row) => row,
+    let lock_token = Uuid::new_v4().simple().to_string();
+    match db_client
+        .acquire_link_guest_prov_lock(&localpart, &lock_token)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                did = %did,
+                "link-guest sign-in: provisioning lock contended for localpart"
+            );
+            return Err(unavailable(
+                "Guest sign-in is already in progress. Please try again shortly.",
+            ));
+        }
         Err(e) => {
             warn!(
                 did = %did,
                 error = %e,
-                "link-guest sign-in: admin_get_user failed"
+                "link-guest sign-in: failed to acquire provisioning lock"
             );
             return Err(unavailable(
                 "Guest sign-in is temporarily unavailable. Please try again shortly.",
             ));
         }
-    };
+    }
 
-    match existing {
-        Some(row) if row.deactivated => {
-            warn!(
-                did = %did,
-                "link-guest sign-in: refusing deactivated account"
-            );
-            return Err(access_denied(
-                "This guest account has been deactivated. Please reload to start a fresh guest session.",
-            ));
+    let provision_res: Result<(), CustomError> = async {
+        // Re-check under the provisioning lock to close the cross-path TOCTOU window
+        // against a concurrent invite-guest `/guest/redeem` (which checks prov_lock
+        // atomically in Redis).
+        if let Err(e) = refuse_guest_did(db_client, did).await {
+            return Err(match e {
+                CustomError::ServiceUnavailable(_) => unavailable(
+                    "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                ),
+                other => other,
+            });
         }
-        Some(row) if row.admin || row.appservice_id.is_some() => {
-            warn!(
-                did = %did,
-                admin = row.admin,
-                appservice = row.appservice_id.is_some(),
-                "link-guest sign-in: refusing privileged or appservice account"
-            );
-            return Err(access_denied("This identity cannot be used as a guest."));
-        }
-        Some(row)
-            if row.user_type.as_deref() == Some(crate::guest::handoff::LINK_GUEST_USER_TYPE) =>
-        {
-            // Returning link guest: account already exists with the link-guest marker.
-        }
-        Some(row) if row.user_type.is_none() => {
-            match db_client.is_link_guest_acct_checked(&localpart).await {
-                Ok(true) => {
-                    // Own half-made retry after a failure between provision_user and
-                    // admin_put_user(user_type).
-                    if let Err(e) = synapse.provision_user(&localpart, &alias).await {
+
+        let existing = match synapse.admin_get_user(&localpart, server_name).await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!(
+                    did = %did,
+                    error = %e,
+                    "link-guest sign-in: admin_get_user failed"
+                );
+                return Err(unavailable(
+                    "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                ));
+            }
+        };
+
+        match existing {
+            Some(row) if row.deactivated => {
+                warn!(
+                    did = %did,
+                    "link-guest sign-in: refusing deactivated account"
+                );
+                return Err(access_denied(
+                    "This guest account has been deactivated. Please reload to start a fresh guest session.",
+                ));
+            }
+            Some(row) if row.admin || row.appservice_id.is_some() => {
+                warn!(
+                    did = %did,
+                    admin = row.admin,
+                    appservice = row.appservice_id.is_some(),
+                    "link-guest sign-in: refusing privileged or appservice account"
+                );
+                return Err(access_denied("This identity cannot be used as a guest."));
+            }
+            Some(row)
+                if row.user_type.as_deref() == Some(crate::guest::handoff::LINK_GUEST_USER_TYPE) =>
+            {
+                // Returning link guest: account already exists with the link-guest marker.
+            }
+            Some(row) if row.user_type.is_none() => {
+                match db_client.is_link_guest_acct_checked(&localpart).await {
+                    Ok(true) => {
+                        // Own half-made retry after a failure between provision_user and
+                        // admin_put_user(user_type).
+                        if let Err(e) = synapse.provision_user(&localpart, &alias).await {
+                            warn!(
+                                did = %did,
+                                error = %e,
+                                "link-guest sign-in: retry provision_user failed"
+                            );
+                            return Err(unavailable(
+                                "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                            ));
+                        }
+                        if let Err(e) = synapse
+                            .admin_put_user(
+                                &localpart,
+                                server_name,
+                                "user_type",
+                                &serde_json::json!({
+                                    "user_type": crate::guest::handoff::LINK_GUEST_USER_TYPE
+                                }),
+                            )
+                            .await
+                        {
+                            warn!(
+                                did = %did,
+                                error = %e,
+                                "link-guest sign-in: retry admin_put_user(user_type) failed"
+                            );
+                            return Err(unavailable(
+                                "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                            ));
+                        }
+                        if let Err(e) = db_client.clear_link_guest_acct_checked(&localpart).await {
+                            warn!(
+                                did = %did,
+                                error = %e,
+                                "link-guest sign-in: clearing acct_checked failed (expires on its own)"
+                            );
+                        }
+                    }
+                    Ok(false) => {
+                        warn!(
+                            did = %did,
+                            "link-guest sign-in: refusing existing untagged account"
+                        );
+                        return Err(access_denied(
+                            "This guest identity is already registered. Please reload to start a fresh guest session.",
+                        ));
+                    }
+                    Err(e) => {
                         warn!(
                             did = %did,
                             error = %e,
-                            "link-guest sign-in: retry provision_user failed"
+                            "link-guest sign-in: acct_checked lookup failed"
                         );
                         return Err(unavailable(
                             "Guest sign-in is temporarily unavailable. Please try again shortly.",
                         ));
                     }
-                    if let Err(e) = synapse
-                        .admin_put_user(
-                            &localpart,
-                            server_name,
-                            "user_type",
-                            &serde_json::json!({
-                                "user_type": crate::guest::handoff::LINK_GUEST_USER_TYPE
-                            }),
-                        )
-                        .await
-                    {
-                        warn!(
-                            did = %did,
-                            error = %e,
-                            "link-guest sign-in: retry admin_put_user(user_type) failed"
-                        );
-                        return Err(unavailable(
-                            "Guest sign-in is temporarily unavailable. Please try again shortly.",
-                        ));
-                    }
-                    if let Err(e) = db_client.clear_link_guest_acct_checked(&localpart).await {
-                        warn!(
-                            did = %did,
-                            error = %e,
-                            "link-guest sign-in: clearing acct_checked failed (expires on its own)"
-                        );
-                    }
                 }
-                Ok(false) => {
-                    warn!(
-                        did = %did,
-                        "link-guest sign-in: refusing existing untagged account"
-                    );
-                    return Err(access_denied(
-                        "This guest identity is already registered. Please reload to start a fresh guest session.",
-                    ));
-                }
-                Err(e) => {
+            }
+            Some(row) => {
+                warn!(
+                    did = %did,
+                    user_type = ?row.user_type,
+                    "link-guest sign-in: refusing account with incompatible user_type"
+                );
+                return Err(access_denied(
+                    "This identity cannot be used as a link guest.",
+                ));
+            }
+            None => {
+                if let Err(e) = db_client.mark_link_guest_acct_checked(&localpart).await {
                     warn!(
                         did = %did,
                         error = %e,
-                        "link-guest sign-in: acct_checked lookup failed"
+                        "link-guest sign-in: mark_link_guest_acct_checked failed"
                     );
                     return Err(unavailable(
                         "Guest sign-in is temporarily unavailable. Please try again shortly.",
                     ));
                 }
+                if let Err(e) = synapse.provision_user(&localpart, &alias).await {
+                    warn!(
+                        did = %did,
+                        error = %e,
+                        "link-guest sign-in: provision_user failed"
+                    );
+                    return Err(unavailable(
+                        "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                    ));
+                }
+                if let Err(e) = synapse
+                    .admin_put_user(
+                        &localpart,
+                        server_name,
+                        "user_type",
+                        &serde_json::json!({
+                            "user_type": crate::guest::handoff::LINK_GUEST_USER_TYPE
+                        }),
+                    )
+                    .await
+                {
+                    warn!(
+                        did = %did,
+                        error = %e,
+                        "link-guest sign-in: admin_put_user(user_type) failed"
+                    );
+                    return Err(unavailable(
+                        "Guest sign-in is temporarily unavailable. Please try again shortly.",
+                    ));
+                }
+                if let Err(e) = db_client.clear_link_guest_acct_checked(&localpart).await {
+                    warn!(
+                        did = %did,
+                        error = %e,
+                        "link-guest sign-in: clearing acct_checked failed (expires on its own)"
+                    );
+                }
             }
         }
-        Some(row) => {
-            warn!(
-                did = %did,
-                user_type = ?row.user_type,
-                "link-guest sign-in: refusing account with incompatible user_type"
-            );
-            return Err(access_denied(
-                "This identity cannot be used as a link guest.",
-            ));
-        }
-        None => {
-            if let Err(e) = db_client.mark_link_guest_acct_checked(&localpart).await {
-                warn!(
-                    did = %did,
-                    error = %e,
-                    "link-guest sign-in: mark_link_guest_acct_checked failed"
-                );
-                return Err(unavailable(
-                    "Guest sign-in is temporarily unavailable. Please try again shortly.",
-                ));
-            }
-            if let Err(e) = synapse.provision_user(&localpart, &alias).await {
-                warn!(
-                    did = %did,
-                    error = %e,
-                    "link-guest sign-in: provision_user failed"
-                );
-                return Err(unavailable(
-                    "Guest sign-in is temporarily unavailable. Please try again shortly.",
-                ));
-            }
-            if let Err(e) = synapse
-                .admin_put_user(
-                    &localpart,
-                    server_name,
-                    "user_type",
-                    &serde_json::json!({
-                        "user_type": crate::guest::handoff::LINK_GUEST_USER_TYPE
-                    }),
-                )
-                .await
-            {
-                warn!(
-                    did = %did,
-                    error = %e,
-                    "link-guest sign-in: admin_put_user(user_type) failed"
-                );
-                return Err(unavailable(
-                    "Guest sign-in is temporarily unavailable. Please try again shortly.",
-                ));
-            }
-            if let Err(e) = db_client.clear_link_guest_acct_checked(&localpart).await {
-                warn!(
-                    did = %did,
-                    error = %e,
-                    "link-guest sign-in: clearing acct_checked failed (expires on its own)"
-                );
-            }
-        }
+
+        Ok(())
     }
+    .await;
+
+    let _ = db_client
+        .release_link_guest_prov_lock(&localpart, &lock_token)
+        .await;
+
+    provision_res?;
 
     if let Some(publication) = did_publication {
         publish_attested_did_field(did, &localpart, synapse, server_name, publication).await;
@@ -4261,43 +4443,51 @@ pub async fn sign_in(
         // M6: a guest DID does not sign in by signature on Path B.
         refuse_guest_did(db_client, &siwx_cookie.did).await?;
 
-        let msg_nonce = extract_nonce(&siwx_cookie.message)
-            .ok_or_else(|| anyhow!("Nonce not found in CAIP-122 message"))?;
-        if msg_nonce != session_entry.siwe_nonce {
-            return Err(CustomError::BadRequest("Nonce mismatch".to_string()));
-        }
-
         let redirect_url = redirect_uri.url();
-        if !extract_resources(&siwx_cookie.message)
-            .iter()
-            .any(|r| Url::parse(r).ok().as_ref() == Some(redirect_url))
-        {
-            // The client signed a message that binds no (or another) redirect
-            // URI: its mistake, not a server fault.
-            return Err(CustomError::BadRequest(
-                "Missing or mismatched resource in CAIP-122 message".to_string(),
-            ));
-        }
-
+        let expected_domain = redirect_uri_domain(&redirect_uri);
         // Detect plain-link guest declaration from the signed CAIP-122 statement.
         // Non-guest messages keep the exact pre-existing Path B behavior (C1 lenient
         // enforce-if-present expiration) so older guest.html and headless agents work.
-        let expected_domain = redirect_uri_domain(&redirect_uri);
-        let is_link_guest = detect_link_guest_statement(&siwx_cookie.message, &expected_domain)?;
-        if is_link_guest {
+        let is_link_guest = if message_has_link_guest_statement(&siwx_cookie.message) {
             if did_method.method_name() != "key" {
                 return Err(CustomError::BadRequest(
                     "Guest sign-in requires a did:key identity".to_string(),
                 ));
             }
-            enforce_link_guest_expiration(&siwx_cookie.message, Utc::now())?;
+            validate_link_guest_caip122(
+                &siwx_cookie.message,
+                &expected_domain,
+                &siwx_cookie.did,
+                redirect_url,
+                &session_entry.siwe_nonce,
+                Utc::now(),
+            )?;
+            true
         } else {
+            let msg_nonce = extract_nonce(&siwx_cookie.message)
+                .ok_or_else(|| anyhow!("Nonce not found in CAIP-122 message"))?;
+            if msg_nonce != session_entry.siwe_nonce {
+                return Err(CustomError::BadRequest("Nonce mismatch".to_string()));
+            }
+
+            if !extract_resources(&siwx_cookie.message)
+                .iter()
+                .any(|r| Url::parse(r).ok().as_ref() == Some(redirect_url))
+            {
+                // The client signed a message that binds no (or another) redirect
+                // URI: its mistake, not a server fault.
+                return Err(CustomError::BadRequest(
+                    "Missing or mismatched resource in CAIP-122 message".to_string(),
+                ));
+            }
+
             // C1 (login path): enforce the message Expiration Time. The login
             // frontend already sets a 48h `expirationTime`, so this is server-only
             // and non-breaking. Only the wallet (Path B) CAIP-122 path is affected;
             // the WebAuthn (Path A) ceremony has no CAIP-122 message to expire.
             enforce_login_expiration(&siwx_cookie.message, Utc::now())?;
-        }
+            false
+        };
 
         (siwx_cookie.did, is_link_guest)
     };
@@ -4324,13 +4514,14 @@ pub async fn sign_in(
     // bound redirect_uri (8.1, 8.11) instead of an issuer page with no exit, and so does a
     // device check that could not be read (8.27, `temporarily_unavailable`).
     let refuse_deleted_ids = guest_config.is_some_and(|c| c.refuse_deleted_device_ids);
+    let redirect_refusals = refuse_deleted_ids || is_link_guest;
     let proposed_device_id = bound_device_id(request.scope.as_deref())?;
     // SS4 flag 2 (and plain-link guest): C2 step 3 (below) runs here instead, before the
     // first refusal, so an error redirect only ever goes to a redirect_uri the client's
     // registration still lists; a stale one gets the re-validation's issuer error. It reads
     // Redis only, so the refusals still come before the deactivation gate and every Synapse
     // call. Flag 2 off (on non-link-guest) keeps the re-validation where it was.
-    let revalidated_client = if refuse_deleted_ids || is_link_guest {
+    let revalidated_client = if redirect_refusals {
         Some(validate_registered_redirect_uri(&request.client_id, &redirect_uri, db_client).await?)
     } else {
         None
@@ -4355,7 +4546,7 @@ pub async fn sign_in(
     };
     let refuse_pre_claim = || {
         warn!(did = %did, "sign_in: refused a pre-claim device id (GP-CLM-26)");
-        if refuse_deleted_ids {
+        if redirect_refusals {
             sign_in_refusal_redirect(
                 &redirect_uri,
                 &request,
@@ -4369,7 +4560,7 @@ pub async fn sign_in(
     if let Some(proposed) = proposed_device_id.clone() {
         let pre_claim = match db_client.device_is_pre_claim_for_did(&did, &proposed).await {
             Ok(pre_claim) => pre_claim,
-            Err(e) if refuse_deleted_ids => return Err(check_unavailable("pre-claim", e)),
+            Err(e) if redirect_refusals => return Err(check_unavailable("pre-claim", e)),
             Err(e) => return Err(e.into()),
         };
         if pre_claim {
@@ -4465,7 +4656,6 @@ pub async fn sign_in(
     // `access_denied` for a deactivated (or erased) account, `temporarily_unavailable`
     // when the gate could not decide. Flag 2 off keeps the 401 and 503 issuer pages.
     if let Err(e) = crate::webauthn::reject_if_deactivated(synapse_client, &did).await {
-        let redirect_refusals = refuse_deleted_ids || is_link_guest;
         return Err(match e {
             CustomError::Unauthorized(msg) if redirect_refusals => sign_in_refusal_redirect(
                 &redirect_uri,
@@ -4522,10 +4712,12 @@ pub async fn sign_in(
             // resolver: a guessed one would index the grant under a name the user's
             // revocation never names.
             let resolved = resolve_generic_identity(&did, synapse_client).await?;
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
             if let Some(synapse) = synapse_client {
                 provision_synapse_account(&did, &resolved, synapse, server_name, did_publication)
                     .await;
             }
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
             (resolved.localpart.clone(), None)
         }
         ClientClass::Matrix if is_link_guest => {
@@ -4562,10 +4754,11 @@ pub async fn sign_in(
             // would open and the paths that do exercise `degraded` freely, is at the
             // gate's call site above.
             let resolved = crate::localpart::resolve_identity_or_legacy(&did, synapse_client).await;
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
             // SS4 flag 2 (8.27): no grant without a Synapse device. A failed upsert
             // answers `temporarily_unavailable` before the cross-signing reset window is
             // armed and before a code exists; flag 2 off keeps today's warning.
-            let device_id = provision_synapse_device_with(
+            let provision_result = provision_synapse_device_with(
                 &did,
                 &resolved,
                 synapse_client,
@@ -4575,16 +4768,18 @@ pub async fn sign_in(
                 did_publication,
                 refuse_deleted_ids,
             )
-            .await
-            .map_err(|()| {
-                sign_in_refusal_redirect(
-                    &redirect_uri,
-                    &request,
-                    CoreAuthErrorResponseType::TemporarilyUnavailable,
-                    DEVICE_PROVISIONING_UNAVAILABLE_MSG,
-                )
-            })?
-            .map(|device| device.id);
+            .await;
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
+            let device_id = provision_result
+                .map_err(|()| {
+                    sign_in_refusal_redirect(
+                        &redirect_uri,
+                        &request,
+                        CoreAuthErrorResponseType::TemporarilyUnavailable,
+                        DEVICE_PROVISIONING_UNAVAILABLE_MSG,
+                    )
+                })?
+                .map(|device| device.id);
             (resolved.localpart.clone(), device_id)
         }
         ClientClass::Generic => {
@@ -4596,10 +4791,12 @@ pub async fn sign_in(
             // The gate above covers a fault it sees; the fallible resolver here covers one
             // that arrives after it, which the Matrix branch answers with the legacy guess.
             let resolved = resolve_generic_identity(&did, synapse_client).await?;
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
             if let Some(synapse) = synapse_client {
                 provision_synapse_account(&did, &resolved, synapse, server_name, did_publication)
                     .await;
             }
+            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
             // No device and no cross-signing reset: a generic client's token is not a
             // Matrix session, so there is nothing for either to belong to.
             (resolved.localpart.clone(), None)
@@ -4623,7 +4820,7 @@ pub async fn sign_in(
         match db_client.device_is_pre_claim_for_did(&did, device).await {
             Ok(true) => return Err(refuse_pre_claim()),
             Ok(false) => {}
-            Err(e) if refuse_deleted_ids => return Err(check_unavailable("pre-claim", e)),
+            Err(e) if redirect_refusals => return Err(check_unavailable("pre-claim", e)),
             Err(e) => return Err(e.into()),
         }
     }
@@ -16745,26 +16942,31 @@ pub(crate) mod link_guest_tests {
         msg
     }
 
-    // -- Pure parser & expiration tests -------------------------------------
+    // -- Pure parser & structural validation tests --------------------------
 
     #[test]
-    fn parser_accepts_valid_lf_and_crlf_guest_messages() {
+    fn parser_accepts_valid_lf_crlf_and_full_did_guest_messages() {
         let now = Utc::now();
         let exp = (now + Duration::minutes(15)).to_rfc3339();
-        let msg = guest_caip122_message(
-            DOMAIN,
-            "z6MkExampleKey",
-            &format!("You are signing in to {DOMAIN} as a guest."),
-            REDIRECT,
-            "nonce123",
-            Some(&exp),
-        );
-        assert!(detect_link_guest_statement(&msg, DOMAIN).unwrap());
-        enforce_link_guest_expiration(&msg, now).unwrap();
+        let redirect = Url::parse(REDIRECT).unwrap();
+        let did = "did:key:z6MkExampleKey";
 
-        let crlf = msg.replace('\n', "\r\n");
-        assert!(detect_link_guest_statement(&crlf, DOMAIN).unwrap());
-        enforce_link_guest_expiration(&crlf, now).unwrap();
+        for key_line in ["z6MkExampleKey", did] {
+            let msg = guest_caip122_message(
+                DOMAIN,
+                key_line,
+                &format!("You are signing in to {DOMAIN} as a guest."),
+                REDIRECT,
+                "nonce123",
+                Some(&exp),
+            );
+            assert!(message_has_link_guest_statement(&msg));
+            validate_link_guest_caip122(&msg, DOMAIN, did, &redirect, "nonce123", now).unwrap();
+
+            let crlf = msg.replace('\n', "\r\n");
+            assert!(message_has_link_guest_statement(&crlf));
+            validate_link_guest_caip122(&crlf, DOMAIN, did, &redirect, "nonce123", now).unwrap();
+        }
     }
 
     #[test]
@@ -16781,7 +16983,7 @@ pub(crate) mod link_guest_tests {
             "nonce123",
             None,
         );
-        assert!(!detect_link_guest_statement(&ordinary, DOMAIN).unwrap());
+        assert!(!message_has_link_guest_statement(&ordinary));
 
         // Statementless CAIP-122 message (line 3 is URI: ...).
         let no_statement = format!(
@@ -16797,15 +16999,20 @@ pub(crate) mod link_guest_tests {
              - {REDIRECT}\n\
              - You are signing in to {DOMAIN} as a guest."
         );
-        assert!(!detect_link_guest_statement(&no_statement, DOMAIN).unwrap());
+        assert!(!message_has_link_guest_statement(&no_statement));
 
         // Spoofed guest statement stuffed inside Resources: alongside an ordinary statement.
         let spoofed_resource = format!("{ordinary}\n- You are signing in to {DOMAIN} as a guest.");
-        assert!(!detect_link_guest_statement(&spoofed_resource, DOMAIN).unwrap());
+        assert!(!message_has_link_guest_statement(&spoofed_resource));
     }
 
     #[test]
     fn parser_rejects_wrong_domain_or_spoofed_guest_statement() {
+        let now = Utc::now();
+        let exp = (now + Duration::minutes(15)).to_rfc3339();
+        let redirect = Url::parse(REDIRECT).unwrap();
+        let did = "did:key:z6MkExampleKey";
+
         for bad_stmt in [
             "You are signing in to other.example.org as a guest.",
             "You are signing in to other.example.org AS A GUEST.",
@@ -16818,11 +17025,15 @@ pub(crate) mod link_guest_tests {
                 bad_stmt,
                 REDIRECT,
                 "nonce123",
-                None,
+                Some(&exp),
+            );
+            assert!(
+                message_has_link_guest_statement(&msg),
+                "statement `{bad_stmt}` must be detected as a guest attempt, never fall through"
             );
             assert!(
                 matches!(
-                    detect_link_guest_statement(&msg, DOMAIN),
+                    validate_link_guest_caip122(&msg, DOMAIN, did, &redirect, "nonce123", now),
                     Err(CustomError::BadRequest(_))
                 ),
                 "statement `{bad_stmt}` must be rejected, never fall through"
@@ -16831,8 +17042,227 @@ pub(crate) mod link_guest_tests {
     }
 
     #[test]
+    fn f3_structural_validation_rejects_domain_key_uri_nonce_smuggling_and_malformed_shapes() {
+        let now = Utc::now();
+        let exp = (now + Duration::minutes(15)).to_rfc3339();
+        let redirect = Url::parse(REDIRECT).unwrap();
+        let did = "did:key:z6MkExampleKey";
+        let stmt = format!("You are signing in to {DOMAIN} as a guest.");
+
+        // 1. Wrong domain in lines[0].
+        let wrong_header_domain = format!(
+            "other.example.org wants you to sign in with your Ed25519 key:\n\
+             z6MkExampleKey\n\
+             \n\
+             {stmt}\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {exp}\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        assert!(message_has_link_guest_statement(&wrong_header_domain));
+        assert!(matches!(
+            validate_link_guest_caip122(
+                &wrong_header_domain,
+                DOMAIN,
+                did,
+                &redirect,
+                "nonce123",
+                now
+            ),
+            Err(CustomError::BadRequest(_))
+        ));
+
+        // 2. Wrong key in lines[1].
+        let wrong_key = guest_caip122_message(
+            DOMAIN,
+            "z6MkSomeoneElse",
+            &stmt,
+            REDIRECT,
+            "nonce123",
+            Some(&exp),
+        );
+        assert!(message_has_link_guest_statement(&wrong_key));
+        assert!(matches!(
+            validate_link_guest_caip122(&wrong_key, DOMAIN, did, &redirect, "nonce123", now),
+            Err(CustomError::BadRequest(_))
+        ));
+
+        // 3. Mismatched URI: on lines[5] (even with matching Resources:).
+        let mismatched_uri = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             z6MkExampleKey\n\
+             \n\
+             {stmt}\n\
+             \n\
+             URI: https://evil.example.org/callback\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {exp}\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        assert!(message_has_link_guest_statement(&mismatched_uri));
+        assert!(matches!(
+            validate_link_guest_caip122(&mismatched_uri, DOMAIN, did, &redirect, "nonce123", now),
+            Err(CustomError::BadRequest(_))
+        ));
+
+        // 4. Duplicate Nonce: in header fields (and Nonce: without space).
+        for extra_nonce in ["Nonce: nonce123", "Nonce: other", "Nonce:other"] {
+            let dup_nonce = format!(
+                "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                 z6MkExampleKey\n\
+                 \n\
+                 {stmt}\n\
+                 \n\
+                 URI: {REDIRECT}\n\
+                 Version: 1\n\
+                 Nonce: nonce123\n\
+                 {extra_nonce}\n\
+                 Issued At: 2026-12-11T21:00:00.000Z\n\
+                 Expiration Time: {exp}\n\
+                 Resources:\n\
+                 - {REDIRECT}"
+            );
+            assert!(message_has_link_guest_statement(&dup_nonce));
+            assert!(
+                matches!(
+                    validate_link_guest_caip122(
+                        &dup_nonce,
+                        DOMAIN,
+                        did,
+                        &redirect,
+                        "nonce123",
+                        now
+                    ),
+                    Err(CustomError::BadRequest(ref m)) if m.contains("Duplicate Nonce")
+                ),
+                "duplicate nonce `{extra_nonce}` must be rejected"
+            );
+        }
+
+        // 5. Expiration Time: smuggled into lines[1] (with none in header fields).
+        let smuggled_exp_line1 = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             Expiration Time: {exp}\n\
+             \n\
+             {stmt}\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        assert!(message_has_link_guest_statement(&smuggled_exp_line1));
+        assert!(matches!(
+            validate_link_guest_caip122(
+                &smuggled_exp_line1,
+                DOMAIN,
+                did,
+                &redirect,
+                "nonce123",
+                now
+            ),
+            Err(CustomError::BadRequest(_))
+        ));
+
+        // 6. Expiration Time: smuggled after Resources: (none in header fields).
+        let smuggled_exp_after_res = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             z6MkExampleKey\n\
+             \n\
+             {stmt}\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Resources:\n\
+             - {REDIRECT}\n\
+             Expiration Time: {exp}"
+        );
+        assert!(message_has_link_guest_statement(&smuggled_exp_after_res));
+        assert!(matches!(
+            validate_link_guest_caip122(
+                &smuggled_exp_after_res,
+                DOMAIN,
+                did,
+                &redirect,
+                "nonce123",
+                now
+            ),
+            Err(CustomError::BadRequest(ref m)) if m.contains("requires an Expiration Time")
+        ));
+
+        // 7. Malformed guest statement shapes: trailing space on line 0, and missing blank
+        //    line before URI:. Neither may silently fall through to untagged member login.
+        let trailing_space_line0 = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key: \n\
+             z6MkExampleKey\n\
+             \n\
+             {stmt}\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {exp}\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        assert!(message_has_link_guest_statement(&trailing_space_line0));
+        assert!(matches!(
+            validate_link_guest_caip122(
+                &trailing_space_line0,
+                DOMAIN,
+                did,
+                &redirect,
+                "nonce123",
+                now
+            ),
+            Err(CustomError::BadRequest(_))
+        ));
+
+        let missing_blank_before_uri = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             z6MkExampleKey\n\
+             \n\
+             {stmt}\n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {exp}\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        assert!(message_has_link_guest_statement(&missing_blank_before_uri));
+        assert!(matches!(
+            validate_link_guest_caip122(
+                &missing_blank_before_uri,
+                DOMAIN,
+                did,
+                &redirect,
+                "nonce123",
+                now
+            ),
+            Err(CustomError::BadRequest(_))
+        ));
+    }
+
+    #[test]
     fn guest_expiration_enforces_presence_uniqueness_rfc3339_and_bounds() {
         let now = Utc::now();
+        let redirect = Url::parse(REDIRECT).unwrap();
+        let did = "did:key:z6MkExampleKey";
 
         // Missing Expiration Time.
         let missing = guest_caip122_message(
@@ -16844,14 +17274,30 @@ pub(crate) mod link_guest_tests {
             None,
         );
         assert!(matches!(
-            enforce_link_guest_expiration(&missing, now),
+            validate_link_guest_caip122(&missing, DOMAIN, did, &redirect, "nonce123", now),
             Err(CustomError::BadRequest(ref m)) if m.contains("requires an Expiration Time")
         ));
 
-        // Duplicate Expiration Time (both LF and CRLF).
+        // Duplicate Expiration Time (in header fields and after Resources, both LF and CRLF).
         let valid_exp = (now + Duration::minutes(10)).to_rfc3339();
-        let dup = format!(
-            "{}\nExpiration Time: {}",
+        let second_exp = (now + Duration::minutes(20)).to_rfc3339();
+        let dup_in_headers = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             z6MkExampleKey\n\
+             \n\
+             You are signing in to {DOMAIN} as a guest.\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: nonce123\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {valid_exp}\n\
+             Expiration Time: {second_exp}\n\
+             Resources:\n\
+             - {REDIRECT}"
+        );
+        let dup_after_res = format!(
+            "{}\nExpiration Time: {second_exp}",
             guest_caip122_message(
                 DOMAIN,
                 "z6MkExampleKey",
@@ -16859,15 +17305,34 @@ pub(crate) mod link_guest_tests {
                 REDIRECT,
                 "nonce123",
                 Some(&valid_exp),
-            ),
-            (now + Duration::minutes(20)).to_rfc3339()
+            )
         );
-        for variant in [dup.clone(), dup.replace('\n', "\r\n")] {
+        for variant in [
+            dup_in_headers.clone(),
+            dup_in_headers.replace('\n', "\r\n"),
+            dup_after_res.clone(),
+            dup_after_res.replace('\n', "\r\n"),
+        ] {
             assert!(matches!(
-                enforce_link_guest_expiration(&variant, now),
+                validate_link_guest_caip122(&variant, DOMAIN, did, &redirect, "nonce123", now),
                 Err(CustomError::BadRequest(ref m)) if m.contains("Duplicate Expiration Time")
             ));
         }
+
+        // Expiration Time without space after colon.
+        let no_space_exp = guest_caip122_message(
+            DOMAIN,
+            "z6MkExampleKey",
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            "nonce123",
+            Some(&valid_exp),
+        )
+        .replace("Expiration Time: ", "Expiration Time:");
+        assert!(matches!(
+            validate_link_guest_caip122(&no_space_exp, DOMAIN, did, &redirect, "nonce123", now),
+            Err(CustomError::BadRequest(_))
+        ));
 
         // Malformed timestamp.
         let bad_ts = guest_caip122_message(
@@ -16879,7 +17344,7 @@ pub(crate) mod link_guest_tests {
             Some("not-a-timestamp"),
         );
         assert!(matches!(
-            enforce_link_guest_expiration(&bad_ts, now),
+            validate_link_guest_caip122(&bad_ts, DOMAIN, did, &redirect, "nonce123", now),
             Err(CustomError::BadRequest(_))
         ));
 
@@ -16894,7 +17359,7 @@ pub(crate) mod link_guest_tests {
                 Some(&(now - Duration::seconds(past_secs)).to_rfc3339()),
             );
             assert!(matches!(
-                enforce_link_guest_expiration(&expired, now),
+                validate_link_guest_caip122(&expired, DOMAIN, did, &redirect, "nonce123", now),
                 Err(CustomError::BadRequest(ref m)) if m.contains("expired")
             ));
         }
@@ -16908,7 +17373,7 @@ pub(crate) mod link_guest_tests {
             "nonce123",
             Some(&(now - Duration::seconds(60)).to_rfc3339()),
         );
-        enforce_link_guest_expiration(&skewed, now).unwrap();
+        validate_link_guest_caip122(&skewed, DOMAIN, did, &redirect, "nonce123", now).unwrap();
 
         // Upper bound: exactly 3600s accepted; > 3600s rejected.
         let at_cap = guest_caip122_message(
@@ -16919,7 +17384,7 @@ pub(crate) mod link_guest_tests {
             "nonce123",
             Some(&(now + Duration::seconds(3600)).to_rfc3339()),
         );
-        enforce_link_guest_expiration(&at_cap, now).unwrap();
+        validate_link_guest_caip122(&at_cap, DOMAIN, did, &redirect, "nonce123", now).unwrap();
 
         for future_secs in [3601, 86400, 365 * 86400] {
             let too_far = guest_caip122_message(
@@ -16931,7 +17396,7 @@ pub(crate) mod link_guest_tests {
                 Some(&(now + Duration::seconds(future_secs)).to_rfc3339()),
             );
             assert!(matches!(
-                enforce_link_guest_expiration(&too_far, now),
+                validate_link_guest_caip122(&too_far, DOMAIN, did, &redirect, "nonce123", now),
                 Err(CustomError::BadRequest(_))
             ));
         }
@@ -16954,7 +17419,11 @@ pub(crate) mod link_guest_tests {
         /// Optional override: make `query_user` report deactivated=false even if admin_get_user
         /// reports deactivated=true (models a race between the two probes).
         query_user_hide_deactivated: HashSet<String>,
+        fail_query_user: bool,
         fail_admin_get_user: bool,
+        /// Optional raw JSON payload override returned for `GET /_synapse/admin/v2/users/{mxid}`
+        /// (used to test fail-closed deserialization on malformed admin/appservice_id fields).
+        raw_admin_get_user_body: Option<Value>,
         fail_admin_put_user: bool,
         fail_provision_user: bool,
         fail_upsert_device: bool,
@@ -17012,6 +17481,9 @@ pub(crate) mod link_guest_tests {
                      AxQuery(q): AxQuery<HashMap<String, String>>| async move {
                         let lp = q.get("localpart").cloned().unwrap_or_default();
                         let guard = m.inner.lock().unwrap();
+                        if guard.fail_query_user {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "{}").into_response();
+                        }
                         let Some(user) = guard.users.get(&lp) else {
                             return (
                                 StatusCode::NOT_FOUND,
@@ -17094,6 +17566,9 @@ pub(crate) mod link_guest_tests {
                             .push((format!("GET admin/users/{mxid}"), String::new()));
                         if guard.fail_admin_get_user {
                             return (StatusCode::INTERNAL_SERVER_ERROR, "{}").into_response();
+                        }
+                        if let Some(raw) = guard.raw_admin_get_user_body.clone() {
+                            return (StatusCode::OK, Json(raw)).into_response();
                         }
                         let lp = mxid
                             .strip_prefix('@')
@@ -17496,12 +17971,26 @@ pub(crate) mod link_guest_tests {
             "acct_checked must be cleared after successful retry"
         );
         let log2 = mock.log();
-        assert!(log2.iter().any(|(op, body)| {
-            op == &format!("PUT admin/users/{mxid}")
-                && serde_json::from_str::<Value>(body).ok()
-                    == Some(json!({"user_type": LINK_GUEST_USER_TYPE}))
-        }));
-        assert!(log2.iter().any(|(op, _)| op == "POST upsert_device"));
+        let idx_prov = log2
+            .iter()
+            .position(|(op, _)| op == "POST provision_user")
+            .expect("retry provision_user called");
+        let idx_put = log2
+            .iter()
+            .position(|(op, body)| {
+                op == &format!("PUT admin/users/{mxid}")
+                    && serde_json::from_str::<Value>(body).ok()
+                        == Some(json!({"user_type": LINK_GUEST_USER_TYPE}))
+            })
+            .expect("retry admin_put_user(user_type=io.inblock.link_guest) called");
+        let idx_dev = log2
+            .iter()
+            .position(|(op, _)| op == "POST upsert_device")
+            .expect("retry upsert_device called");
+        assert!(
+            idx_prov < idx_put && idx_put < idx_dev,
+            "retry MUST write user_type strictly before upsert_device: {log2:?}"
+        );
     }
 
     /// T2: pre-existing untagged accounts (both modern AND legacy localparts) are refused
@@ -18243,5 +18732,903 @@ pub(crate) mod link_guest_tests {
                 || op == "POST upsert_device"),
             "admin_get_user fault must not create user, tag, or device: {log:?}"
         );
+    }
+
+    /// F1: per-localpart provisioning lock acquire, contention, owner-checked release,
+    /// and TTL behavior in Redis.
+    #[tokio::test]
+    async fn f1_prov_lock_acquire_contention_and_owner_checked_release() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let lp = format!("lglk{}", &Uuid::new_v4().simple().to_string()[..12]);
+        assert!(db.acquire_link_guest_prov_lock(&lp, "tok-a").await.unwrap());
+        // Contended by another owner.
+        assert!(!db.acquire_link_guest_prov_lock(&lp, "tok-b").await.unwrap());
+        let ttl = db
+            .ttl_for_test(&siwx_oidc::db::guest_records::link_guest_prov_lock_key(&lp))
+            .await;
+        assert!(ttl > 0 && ttl <= 30, "unexpected prov_lock ttl {ttl}");
+        // Releasing with wrong owner token does NOT drop the lock.
+        db.release_link_guest_prov_lock(&lp, "tok-b").await.unwrap();
+        assert!(!db.acquire_link_guest_prov_lock(&lp, "tok-b").await.unwrap());
+        // Releasing with the owner token drops the lock so a new owner can acquire it.
+        db.release_link_guest_prov_lock(&lp, "tok-a").await.unwrap();
+        assert!(db.acquire_link_guest_prov_lock(&lp, "tok-b").await.unwrap());
+        db.release_link_guest_prov_lock(&lp, "tok-b").await.unwrap();
+    }
+
+    /// F1: when `link_guest:prov_lock:{lp}` is already held (e.g., two-tab race),
+    /// `sign_in` returns `temporarily_unavailable` redirect (NEVER `access_denied`),
+    /// performs zero Synapse writes, and does not disturb the existing owner's lock.
+    #[tokio::test]
+    async fn f1_contended_prov_lock_returns_temporarily_unavailable_without_synapse_writes() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+
+        assert!(db
+            .acquire_link_guest_prov_lock(&lp, "tab-1-owner")
+            .await
+            .unwrap());
+
+        let (_, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert_redirect_error(res, "temporarily_unavailable");
+        let log = mock.log();
+        assert!(
+            !log.iter().any(|(op, _)| op.starts_with("GET admin/users/")
+                || op == "POST provision_user"
+                || op.starts_with("PUT admin/users/")
+                || op == "POST upsert_device"),
+            "contended lock must perform zero Synapse admin reads or writes: {log:?}"
+        );
+        // Existing owner's lock must still be held.
+        assert!(!db
+            .acquire_link_guest_prov_lock(&lp, "probe-after-contention")
+            .await
+            .unwrap());
+        db.release_link_guest_prov_lock(&lp, "tab-1-owner")
+            .await
+            .unwrap();
+    }
+
+    /// F1: `link_guest:prov_lock:{lp}` is released after both success and error paths
+    /// (`admin_get_user` fault, `admin_put_user` fault, and `access_denied` refusal).
+    #[tokio::test]
+    async fn f1_prov_lock_released_after_success_and_error_paths() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+
+        // 1. Success path.
+        {
+            let (_mock, synapse, server) = spawn_mock_synapse(&db).await;
+            let key = ed_key();
+            let did = ed_did(&key);
+            let lp = siwx_oidc::mxid::localpart_for(&did);
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+            let msg = guest_caip122_message(
+                DOMAIN,
+                did.strip_prefix("did:key:").unwrap(),
+                &format!("You are signing in to {DOMAIN} as a guest."),
+                REDIRECT,
+                &nonce,
+                Some(&exp),
+            );
+            sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did,
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await
+            .expect("brand-new link guest must succeed");
+            server.abort();
+            assert!(
+                db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap(),
+                "lock must be released after success"
+            );
+            db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
+        }
+
+        // 2. Error paths: admin_get_user failure, admin_put_user failure, access_denied refusal.
+        for mode in ["fail_get", "fail_put", "existing_untagged"] {
+            let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+            let key = ed_key();
+            let did = ed_did(&key);
+            let lp = siwx_oidc::mxid::localpart_for(&did);
+            match mode {
+                "fail_get" => mock.inner.lock().unwrap().fail_admin_get_user = true,
+                "fail_put" => mock.inner.lock().unwrap().fail_admin_put_user = true,
+                "existing_untagged" => mock.seed_user(&lp, MockUser::default()),
+                _ => unreachable!(),
+            }
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+            let msg = guest_caip122_message(
+                DOMAIN,
+                did.strip_prefix("did:key:").unwrap(),
+                &format!("You are signing in to {DOMAIN} as a guest."),
+                REDIRECT,
+                &nonce,
+                Some(&exp),
+            );
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did,
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            server.abort();
+            let expected = if mode == "existing_untagged" {
+                "access_denied"
+            } else {
+                "temporarily_unavailable"
+            };
+            assert_redirect_error(res, expected);
+            assert!(
+                db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap(),
+                "{mode}: lock must be released after error path"
+            );
+            db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
+            let _ = db.clear_link_guest_acct_checked(&lp).await;
+        }
+    }
+
+    /// F1: an ordinary sign-in clears any lingering `link_guest:acct_checked:{lp}` left by
+    /// a prior failed link-guest attempt, so a subsequent link-guest attempt gets
+    /// `access_denied` and NEVER tags the member account.
+    #[tokio::test]
+    async fn f1_ordinary_sign_in_clears_acct_checked_so_member_is_never_tagged() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+
+        // Step 1: failed link-guest attempt (fail_provision_user) leaves `acct_checked` live.
+        mock.inner.lock().unwrap().fail_provision_user = true;
+        let (_, sid1, nonce1) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg1 = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce1,
+            Some(&exp),
+        );
+        let res1 = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid1,
+                &SiwxCookie {
+                    did: did.clone(),
+                    signature: ed_sign_hex(&key, &msg1),
+                    message: msg1,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        assert_redirect_error(res1, "temporarily_unavailable");
+        assert!(db.is_link_guest_acct_checked(&lp).await.unwrap());
+
+        // Step 2: ordinary member sign-in recovers and creates the untagged member account.
+        mock.inner.lock().unwrap().fail_provision_user = false;
+        let (_, sid2, nonce2) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let msg2 = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN}."),
+            REDIRECT,
+            &nonce2,
+            None,
+        );
+        let member_out = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid2,
+                &SiwxCookie {
+                    did: did.clone(),
+                    signature: ed_sign_hex(&key, &msg2),
+                    message: msg2,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await
+        .expect("ordinary member sign-in must succeed");
+        assert!(!member_out.is_link_guest);
+        assert!(
+            !db.is_link_guest_acct_checked(&lp).await.unwrap(),
+            "ordinary sign-in must clear lingering link_guest:acct_checked"
+        );
+
+        // Step 3: subsequent link-guest attempt MUST get access_denied and never tag the member.
+        mock.inner.lock().unwrap().log.clear();
+        let (_, sid3, nonce3) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let msg3 = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce3,
+            Some(&exp),
+        );
+        let res3 = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid3,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg3),
+                    message: msg3,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert_redirect_error(res3, "access_denied");
+        let log3 = mock.log();
+        assert!(
+            !log3
+                .iter()
+                .any(|(op, _)| op.starts_with("PUT admin/users/") || op == "POST upsert_device"),
+            "subsequent link-guest attempt must never tag the member account: {log3:?}"
+        );
+    }
+
+    /// F2: malformed `admin: "true"` or numeric `appservice_id: 42` in Synapse's
+    /// `admin_get_user` response fails deserialization so `provision_link_guest` fails
+    /// closed with `temporarily_unavailable` and performs zero writes.
+    #[tokio::test]
+    async fn f2_malformed_admin_or_appservice_id_fails_closed_temporarily_unavailable() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        for (label, malformed_row) in [
+            (
+                "string_admin",
+                json!({
+                    "name": "@placeholder:matrix.example.org",
+                    "user_type": LINK_GUEST_USER_TYPE,
+                    "deactivated": false,
+                    "admin": "true",
+                    "appservice_id": null,
+                }),
+            ),
+            (
+                "numeric_appservice_id",
+                json!({
+                    "name": "@placeholder:matrix.example.org",
+                    "user_type": LINK_GUEST_USER_TYPE,
+                    "deactivated": false,
+                    "admin": false,
+                    "appservice_id": 42,
+                }),
+            ),
+        ] {
+            let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+            mock.inner.lock().unwrap().raw_admin_get_user_body = Some(malformed_row);
+
+            let key = ed_key();
+            let did = ed_did(&key);
+            let lp = siwx_oidc::mxid::localpart_for(&did);
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+            let msg = guest_caip122_message(
+                DOMAIN,
+                did.strip_prefix("did:key:").unwrap(),
+                &format!("You are signing in to {DOMAIN} as a guest."),
+                REDIRECT,
+                &nonce,
+                Some(&exp),
+            );
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did,
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            server.abort();
+
+            assert_redirect_error(res, "temporarily_unavailable");
+            let log = mock.log();
+            assert!(
+                !log.iter().any(|(op, _)| op == "POST provision_user"
+                    || op.starts_with("PUT admin/users/")
+                    || op == "POST upsert_device"),
+                "{label}: malformed AdminUserRow must perform zero writes: {log:?}"
+            );
+            assert!(
+                db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap(),
+                "{label}: prov_lock must be released after deserialization failure"
+            );
+            db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
+        }
+    }
+
+    /// F3 end-to-end: malformed guest statements (trailing space on line 0, missing blank
+    /// line before `URI: `, wrong header domain, mismatched `URI:`, duplicate `Nonce:`,
+    /// `Expiration Time:` smuggled into line 1) return `BadRequest` from `sign_in` and
+    /// NEVER fall through to untagged member sign-in or touch Synapse.
+    #[tokio::test]
+    async fn f3_malformed_guest_caip122_rejected_end_to_end_never_falls_through() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let bare = did.strip_prefix("did:key:").unwrap();
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let stmt = format!("You are signing in to {DOMAIN} as a guest.");
+
+        let build_cases = |nonce: &str| {
+            vec![
+                (
+                    "trailing_space_line0",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key: \n\
+                         {bare}\n\n{stmt}\n\nURI: {REDIRECT}\nVersion: 1\nNonce: {nonce}\n\
+                         Issued At: 2026-12-11T21:00:00.000Z\nExpiration Time: {exp}\n\
+                         Resources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "missing_blank_before_uri",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                         {bare}\n\n{stmt}\nURI: {REDIRECT}\nVersion: 1\nNonce: {nonce}\n\
+                         Issued At: 2026-12-11T21:00:00.000Z\nExpiration Time: {exp}\n\
+                         Resources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "wrong_header_domain",
+                    format!(
+                        "other.example.org wants you to sign in with your Ed25519 key:\n\
+                         {bare}\n\n{stmt}\n\nURI: {REDIRECT}\nVersion: 1\nNonce: {nonce}\n\
+                         Issued At: 2026-12-11T21:00:00.000Z\nExpiration Time: {exp}\n\
+                         Resources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "wrong_key_line1",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                         z6MkWrongKey\n\n{stmt}\n\nURI: {REDIRECT}\nVersion: 1\nNonce: {nonce}\n\
+                         Issued At: 2026-12-11T21:00:00.000Z\nExpiration Time: {exp}\n\
+                         Resources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "mismatched_uri_field",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                         {bare}\n\n{stmt}\n\nURI: https://evil.example.org/cb\nVersion: 1\n\
+                         Nonce: {nonce}\nIssued At: 2026-12-11T21:00:00.000Z\n\
+                         Expiration Time: {exp}\nResources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "duplicate_nonce",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                         {bare}\n\n{stmt}\n\nURI: {REDIRECT}\nVersion: 1\nNonce: {nonce}\n\
+                         Nonce: extra\nIssued At: 2026-12-11T21:00:00.000Z\n\
+                         Expiration Time: {exp}\nResources:\n- {REDIRECT}"
+                    ),
+                ),
+                (
+                    "exp_smuggled_in_line1",
+                    format!(
+                        "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+                         Expiration Time: {exp}\n\n{stmt}\n\nURI: {REDIRECT}\nVersion: 1\n\
+                         Nonce: {nonce}\nIssued At: 2026-12-11T21:00:00.000Z\n\
+                         Resources:\n- {REDIRECT}"
+                    ),
+                ),
+            ]
+        };
+
+        let sample_count = build_cases("x").len();
+        for idx in 0..sample_count {
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let (label, msg) = build_cases(&nonce).swap_remove(idx);
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did: did.clone(),
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CustomError::BadRequest(_))),
+                "{label}: expected BadRequest, got {res:?}"
+            );
+        }
+        server.abort();
+        assert!(
+            mock.log().is_empty(),
+            "malformed guest CAIP-122 messages must never touch Synapse: {:?}",
+            mock.log()
+        );
+    }
+
+    /// F5: `fail_provision_user` returns `temporarily_unavailable` redirect, with no
+    /// `admin_put_user`, no `upsert_device`, and no code.
+    #[tokio::test]
+    async fn f5_fail_provision_user_returns_temporarily_unavailable_without_tagging_or_device() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        mock.inner.lock().unwrap().fail_provision_user = true;
+
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+        let (_, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert_redirect_error(res, "temporarily_unavailable");
+        let log = mock.log();
+        assert!(log.iter().any(|(op, _)| op == "POST provision_user"));
+        assert!(!log.iter().any(|(op, _)| op.starts_with("PUT admin/users/")));
+        assert!(!log.iter().any(|(op, _)| op == "POST upsert_device"));
+        assert!(db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap());
+        db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
+        let _ = db.clear_link_guest_acct_checked(&lp).await;
+    }
+
+    /// F5: an unregistered `redirect_uri` on a link-guest refusal returns 400 (no redirect)
+    /// and never touches Synapse.
+    #[tokio::test]
+    async fn f5_unregistered_redirect_uri_returns_400_no_redirect() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+        // Seed existing untagged user so link-guest would otherwise redirect `access_denied`.
+        mock.seed_user(&lp, MockUser::default());
+
+        let (client_id, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        // Replace client's registered redirect URIs so `REDIRECT` is no longer registered.
+        let mut client = db.get_client(client_id.clone()).await.unwrap().unwrap();
+        client.metadata = SiwxClientMetadata::new(
+            vec![RedirectUrl::new("https://other.example.org/callback".into()).unwrap()],
+            LogoutClientMetadata::default(),
+        )
+        .set_token_endpoint_auth_method(Some(CoreClientAuthMethod::None));
+        db.set_client(client_id, client).await.unwrap();
+
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert!(
+            matches!(res, Err(CustomError::BadRequest(_))),
+            "unregistered redirect_uri must return 400 BadRequest (never Redirect), got {res:?}"
+        );
+        assert!(
+            mock.log().is_empty(),
+            "must not touch Synapse when redirect_uri is unregistered: {:?}",
+            mock.log()
+        );
+    }
+
+    /// F5: `response_mode=fragment` on link-guest `access_denied` refusal puts
+    /// `error=access_denied` in the URL fragment, not the query string.
+    #[tokio::test]
+    async fn f5_response_mode_fragment_puts_access_denied_in_fragment() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+        mock.seed_user(&lp, MockUser::default());
+
+        let (_, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let mut sess = db.get_session(sid.clone()).await.unwrap().unwrap();
+        sess.request.as_mut().unwrap().response_mode = Some("fragment".into());
+        db.set_session(sid.clone(), sess).await.unwrap();
+
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        match res {
+            Err(CustomError::Redirect(u)) => {
+                let parsed = Url::parse(&u).unwrap();
+                assert!(parsed.query().is_none(), "expected no query params: {u}");
+                let frag = parsed.fragment().expect("expected fragment on redirect");
+                let params: HashMap<String, String> = url::form_urlencoded::parse(frag.as_bytes())
+                    .into_owned()
+                    .collect();
+                assert_eq!(
+                    params.get("error").map(String::as_str),
+                    Some("access_denied")
+                );
+                assert_eq!(params.get("state").map(String::as_str), Some("guest-state"));
+                assert!(!params.contains_key("code"));
+            }
+            other => panic!("expected Redirect with fragment error=access_denied, got {other:?}"),
+        }
+    }
+
+    /// F5: when `reject_if_deactivated` fails with 503 and `refuse_deleted_ids = false`,
+    /// link-guest sign-in still redirects `temporarily_unavailable` (not a 503 issuer page).
+    #[tokio::test]
+    async fn f5_reject_if_deactivated_503_with_refuse_deleted_ids_false_redirects_temporarily_unavailable(
+    ) {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        mock.inner.lock().unwrap().fail_query_user = true;
+
+        let key = ed_key();
+        let did = ed_did(&key);
+        let (_, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let cfg = crate::config::Config {
+            refuse_deleted_device_ids: false,
+            ..crate::config::Config::default()
+        };
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            Some(&cfg),
+        )
+        .await;
+        server.abort();
+
+        assert_redirect_error(res, "temporarily_unavailable");
+        assert!(
+            !mock.log().iter().any(|(op, _)| op == "POST provision_user"
+                || op.starts_with("PUT admin/users/")
+                || op == "POST upsert_device"),
+            "deactivation gate 503 must not provision: {:?}",
+            mock.log()
+        );
+    }
+
+    /// F5 (and F1 inner lock re-check): a real Redis `guest:acct/{lp}` record hitting
+    /// link-guest Path B is refused by `refuse_guest_did` with 403 `guest_identity` (both
+    /// at Path B entry and inside `provision_link_guest`'s lock-protected re-check).
+    #[tokio::test]
+    async fn f5_real_redis_guest_acct_record_refused_with_403_guest_identity() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+
+        db.put_guest_for_test(&lp, &did, "active", 600, "test-guest-handle")
+            .await;
+
+        let (client_id, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did: did.clone(),
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                res,
+                Err(CustomError::Coded {
+                    status: 403,
+                    code: "guest_identity"
+                })
+            ),
+            "Path B with real guest:acct record must return 403 guest_identity, got {res:?}"
+        );
+
+        // Also exercise the inner lock-protected re-check directly inside `provision_link_guest`
+        // (models a concurrent `/guest/redeem` landing after Path B's outer `refuse_guest_did`).
+        let client = db.get_client(client_id.clone()).await.unwrap().unwrap();
+        let req = AuthorizationRequest {
+            client_id,
+            redirect_uri: REDIRECT.into(),
+            state: "guest-state".into(),
+            response_mode: None,
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+            scope: Some("openid".into()),
+            nonce: None,
+            resource: None,
+        };
+        let redir = RedirectUrl::new(REDIRECT.into()).unwrap();
+        let inner_res = provision_link_guest(
+            &did,
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+            &req,
+            &redir,
+            &client,
+        )
+        .await;
+        server.abort();
+
+        assert!(
+            matches!(
+                inner_res,
+                Err(CustomError::Coded {
+                    status: 403,
+                    code: "guest_identity"
+                })
+            ),
+            "inner lock-protected refuse_guest_did must return 403 guest_identity, got {inner_res:?}"
+        );
+        assert!(
+            mock.log().is_empty(),
+            "guest:acct refusal must not touch Synapse: {:?}",
+            mock.log()
+        );
+        assert!(
+            db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap(),
+            "prov_lock must be released after inner refuse_guest_did refusal"
+        );
+        db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
+        let _ = db.drop_guest_record(&lp).await;
     }
 }

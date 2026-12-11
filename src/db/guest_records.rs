@@ -38,11 +38,25 @@ const REAP_RETRY_PREFIX: &str = "guest:reap:retry/";
 const REAP_FAIL_PREFIX: &str = "guest:reap:fail/";
 /// TTL for the plain-link guest `acct_checked` retry fence (seconds).
 const LINK_GUEST_ACCT_CHECKED_TTL_SECS: u64 = 120;
+/// TTL for the plain-link guest per-localpart provisioning lock (seconds).
+const LINK_GUEST_PROV_LOCK_TTL_SECS: u64 = 30;
+
+/// Owner-checked release for the plain-link guest provisioning lock.
+/// `KEYS`: 1 lock key. `ARGV`: 1 owner token.
+const LINK_GUEST_PROV_UNLOCK: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end
+"#;
 
 /// Redis key for the plain-link guest `acct_checked` retry fence:
 /// `link_guest:acct_checked:{localpart}`.
 pub fn link_guest_acct_checked_key(localpart: &str) -> String {
     format!("link_guest:acct_checked:{localpart}")
+}
+
+/// Redis key for the plain-link guest per-localpart provisioning lock:
+/// `link_guest:prov_lock:{localpart}`.
+pub fn link_guest_prov_lock_key(localpart: &str) -> String {
+    format!("link_guest:prov_lock:{localpart}")
 }
 
 /// The reaper's per-entry lease: `guest:reap:lease/{localpart}` holds the owner token, with
@@ -217,7 +231,8 @@ pub struct RedeemLimits {
 
 /// Mint one guest record, or refuse. `KEYS`: 1 invite, 2 record, 3 due, 4 by_invite,
 /// 5 handle, 6 control, 7 host's invite set, 8 daily-quota prefix, 9 `erased:did`,
-/// 10 `erased:user/<localpart>`, 11 `erased:user/<legacy localpart>`, 12 banned hosts. `KEYS[6]`
+/// 10 `erased:user/<localpart>`, 11 `erased:user/<legacy localpart>`, 12 banned hosts,
+/// 13 `link_guest:acct_checked:<localpart>`, 14 `link_guest:prov_lock:<localpart>`. `KEYS[6]`
 /// is the control HASH (`disabled` field). `ARGV`: 1 secret
 /// hash, 2 localpart, 3 did, 4 first, 5 second, 6 email (`""` for none), 7 consent
 /// version, 8 consent variant, 9 invite id, 10 global max, 11 daily max, 12 host live
@@ -238,6 +253,9 @@ if tonumber(f[2]) <= now then return {0, 'expired'} end
 -- the bounded guest count: a single-use invite (max_guests 1) burns here
 if tonumber(f[3]) >= tonumber(f[4]) then return {0, 'exhausted'} end
 for i = 9, 11 do
+  if redis.call('EXISTS', KEYS[i]) == 1 then return {0, 'did_in_use'} end
+end
+for i = 13, 14 do
   if redis.call('EXISTS', KEYS[i]) == 1 then return {0, 'did_in_use'} end
 end
 if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[10]) then return {0, 'quota', 'global_active'} end
@@ -1540,6 +1558,46 @@ impl RedisClient {
         Ok(())
     }
 
+    /// Acquire the per-localpart plain-link guest provisioning lock
+    /// (`SET link_guest:prov_lock:{localpart} {token} NX EX 30`).
+    /// Returns `Ok(true)` if acquired, `Ok(false)` if another attempt currently holds it.
+    pub async fn acquire_link_guest_prov_lock(&self, localpart: &str, token: &str) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let set: Option<String> = cmd("SET")
+            .arg(link_guest_prov_lock_key(localpart))
+            .arg(token)
+            .arg("NX")
+            .arg("EX")
+            .arg(LINK_GUEST_PROV_LOCK_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest acquire prov_lock: {e}"))?;
+        Ok(set.is_some())
+    }
+
+    /// Release the per-localpart plain-link guest provisioning lock only if `token` still
+    /// matches the stored owner value.
+    pub async fn release_link_guest_prov_lock(&self, localpart: &str, token: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: i64 = cmd("EVAL")
+            .arg(LINK_GUEST_PROV_UNLOCK)
+            .arg(1)
+            .arg(link_guest_prov_lock_key(localpart))
+            .arg(token)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest release prov_lock: {e}"))?;
+        Ok(())
+    }
+
     /// The fence of a hand-off (`sign_in`, S4b): one script, on Redis `TIME`.
     ///
     /// Refuses a record that is not `minted`, `provisioning` or `active`, or is past its
@@ -1797,8 +1855,10 @@ impl RedisClient {
 
     /// Whether siwx-oidc already knows an account for this DID: an erasure marker (by
     /// DID or by either localpart), grants or a tombstone under either localpart, a
-    /// passkey index for the DID, or a guest record under the legacy localpart. No
-    /// Synapse call: the `sign_in` fence (S4) refuses a Synapse-side account.
+    /// passkey index for the DID, a guest record under either localpart, or an in-flight /
+    /// retry-fenced plain-link guest provisioning (`link_guest:acct_checked` or
+    /// `link_guest:prov_lock`). No Synapse call: the `sign_in` fence (S4) refuses a
+    /// Synapse-side account.
     pub async fn guest_did_known(
         &self,
         did: &str,
@@ -1814,6 +1874,8 @@ impl RedisClient {
             keys.push(format!("{}/{lp}", super::grant::KV_GRANT_USER_IDX_PREFIX));
             keys.push(format!("{}/{lp}", super::KV_USER_TOMBSTONE_PREFIX));
             keys.push(guest_account_key(lp));
+            keys.push(link_guest_acct_checked_key(lp));
+            keys.push(link_guest_prov_lock_key(lp));
         }
         let mut conn = self
             .pool
@@ -1846,7 +1908,7 @@ impl RedisClient {
         let erased = |lp: &str| format!("{}/{lp}", super::KV_ERASED_USER_PREFIX);
         let reply: Vec<Value> = cmd("EVAL")
             .arg(REDEEM)
-            .arg(12)
+            .arg(14)
             .arg(invite_key(g.invite_id))
             .arg(guest_account_key(g.localpart))
             .arg(DUE_KEY)
@@ -1863,6 +1925,8 @@ impl RedisClient {
             .arg(erased(g.localpart))
             .arg(erased(g.legacy_localpart))
             .arg(BANNED_HOSTS_KEY)
+            .arg(link_guest_acct_checked_key(g.localpart))
+            .arg(link_guest_prov_lock_key(g.localpart))
             .arg(g.secret_hash)
             .arg(g.localpart)
             .arg(g.did)

@@ -5298,7 +5298,7 @@ mod link_guest_cookie_isolation_tests {
         state: AppState,
         statement: &str,
         incoming_member_cookie: Option<&str>,
-    ) -> HeaderMap {
+    ) -> (HeaderMap, String, String) {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let client_id = format!("cookie-iso-{nonce}");
         let mut client = ClientEntry::new(
@@ -5363,7 +5363,7 @@ mod link_guest_cookie_isolation_tests {
         let sig = hex::encode(key.sign(msg.as_bytes()).to_bytes());
         let siwx = urlencoding::encode(
             &serde_json::to_string(&oidc::SiwxCookie {
-                did,
+                did: did.clone(),
                 message: msg,
                 signature: sig,
             })
@@ -5379,11 +5379,19 @@ mod link_guest_cookie_isolation_tests {
         req_headers.insert(header::COOKIE, cookie_str.parse().unwrap());
         let typed = req_headers.typed_get::<headers::Cookie>().unwrap();
 
-        let (resp_headers, _redirect) =
+        let (resp_headers, redirect) =
             sign_in(State(state), Some(TypedHeader(typed)), RawQuery(None))
                 .await
                 .expect("sign_in HTTP handler must succeed");
-        resp_headers
+        let location = redirect
+            .into_response()
+            .headers()
+            .get(header::LOCATION)
+            .expect("redirect must have Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        (resp_headers, location, did)
     }
 
     #[tokio::test]
@@ -5399,7 +5407,7 @@ mod link_guest_cookie_isolation_tests {
         let member_did = "did:key:z6MkExistingMemberCookieOwner";
         let member_token = redis.create_user_session(member_did).await.unwrap();
 
-        let guest_headers = run_sign_in(
+        let (guest_headers, guest_location, guest_did) = run_sign_in(
             state.clone(),
             &format!("You are signing in to {DOMAIN} as a guest."),
             Some(&member_token),
@@ -5421,9 +5429,30 @@ mod link_guest_cookie_isolation_tests {
             Some(member_did),
             "existing member siwx_user session in Redis must stay intact"
         );
+        // Inspect the issued authorization code and verify CodeEntry.did equals the guest DID,
+        // NOT the incoming `siwx_user` member DID.
+        let guest_redirect_url = url::Url::parse(&guest_location).unwrap();
+        let guest_code = guest_redirect_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("link-guest redirect must carry an authorization code");
+        let guest_code_entry = redis
+            .try_consume_code(guest_code)
+            .await
+            .unwrap()
+            .expect("link-guest code must be stored in Redis");
+        assert_eq!(
+            guest_code_entry.did, guest_did,
+            "issued code must belong to the guest DID"
+        );
+        assert_ne!(
+            guest_code_entry.did, member_did,
+            "issued code must never adopt the incoming siwx_user member DID"
+        );
 
         // Positive control: ordinary non-guest Path B sign-in DOES set `siwx_user=...`.
-        let ordinary_headers =
+        let (ordinary_headers, ordinary_location, ordinary_did) =
             run_sign_in(state, &format!("You are signing in to {DOMAIN}."), None).await;
         assert!(
             ordinary_headers
@@ -5432,6 +5461,18 @@ mod link_guest_cookie_isolation_tests {
                 .any(|v| v.to_str().unwrap_or("").starts_with(&format!("{USER_SESSION_COOKIE}="))),
             "ordinary Path B sign-in must still emit Set-Cookie: siwx_user=...: {ordinary_headers:?}"
         );
+        let ordinary_code = url::Url::parse(&ordinary_location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("ordinary redirect must carry an authorization code");
+        let ordinary_entry = redis
+            .try_consume_code(ordinary_code)
+            .await
+            .unwrap()
+            .expect("ordinary code must be stored in Redis");
+        assert_eq!(ordinary_entry.did, ordinary_did);
 
         server.abort();
     }

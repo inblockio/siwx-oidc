@@ -169,13 +169,15 @@ pub struct AdminUserRow {
     #[serde(default, deserialize_with = "informational_string")]
     pub displayname: Option<String>,
     /// Whether Synapse marks this account as a server administrator. Synapse's `v2/users`
-    /// responses write it as a bool or `0`/`1`; absent, null or odd values read as `false`
-    /// so callers sharing this row never fail to parse a page.
-    #[serde(default, deserialize_with = "informational_flag")]
+    /// responses write it as a bool or `0`/`1`; absent or `null` reads as `false`, and any
+    /// other type (string, float, object, array, out-of-range integer) fails deserialization
+    /// so security checks fail closed rather than misreading a privileged account.
+    #[serde(default, deserialize_with = "flag_from_bool_or_int")]
     pub admin: bool,
-    /// The appservice that owns this account, if any (`null` for ordinary users). Absent,
-    /// null or non-string values read as `None` and never fail the row.
-    #[serde(default, deserialize_with = "informational_string")]
+    /// The appservice that owns this account, if any (`null` or absent for ordinary users).
+    /// Non-string values fail deserialization so security checks fail closed rather than
+    /// misreading an appservice-owned account as ordinary.
+    #[serde(default)]
     pub appservice_id: Option<String>,
 }
 
@@ -208,7 +210,13 @@ where
 {
     match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Bool(b) => Ok(b),
-        serde_json::Value::Number(n) => Ok(n.as_i64().is_some_and(|n| n != 0)),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(serde::de::Error::custom(format!(
+                "expected a bool or 0/1 for a user flag, got {n}"
+            ))),
+        },
         serde_json::Value::Null => Ok(false),
         other => Err(serde::de::Error::custom(format!(
             "expected a bool or 0/1 for a user flag, got {}",
@@ -2775,9 +2783,10 @@ mod tests {
         assert_eq!(name(json!({"name": "@a:hs", "displayname": 7})), Some(None));
     }
 
-    /// `admin` is parsed from bool or `0`/`1`, defaulting to `false` without failing the row.
+    /// `admin` is parsed fail-closed from bool or `0`/`1`, defaulting to `false` for null or
+    /// absent and failing deserialization on malformed types (strings, floats, objects, arrays).
     #[test]
-    fn a_user_row_reads_the_admin_flag_and_never_fails_on_it() {
+    fn a_user_row_reads_the_admin_flag_and_fails_closed_on_invalid_types() {
         let flag = |row: serde_json::Value| {
             serde_json::from_value::<AdminUserRow>(row)
                 .map(|r| r.admin)
@@ -2789,12 +2798,18 @@ mod tests {
         assert_eq!(flag(json!({"name": "@a:hs", "admin": false})), Some(false));
         assert_eq!(flag(json!({"name": "@a:hs", "admin": null})), Some(false));
         assert_eq!(flag(json!({"name": "@a:hs"})), Some(false));
-        assert_eq!(flag(json!({"name": "@a:hs", "admin": "yes"})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": "true"})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": "yes"})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 1.0})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 2})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": {}})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": []})), None);
     }
 
-    /// `appservice_id` is `Some(id)` for a string and `None` for null, absent, or odd values.
+    /// `appservice_id` is `Some(id)` for a string, `None` for null or absent, and fails
+    /// deserialization on non-string values so security checks fail closed.
     #[test]
-    fn a_user_row_reads_appservice_id_and_never_fails_on_it() {
+    fn a_user_row_reads_appservice_id_and_fails_closed_on_invalid_types() {
         let appservice = |row: serde_json::Value| {
             serde_json::from_value::<AdminUserRow>(row)
                 .map(|r| r.appservice_id)
@@ -2811,7 +2826,19 @@ mod tests {
         assert_eq!(appservice(json!({"name": "@a:hs"})), Some(None));
         assert_eq!(
             appservice(json!({"name": "@a:hs", "appservice_id": 42})),
-            Some(None)
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": true})),
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": {}})),
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": []})),
+            None
         );
     }
 
