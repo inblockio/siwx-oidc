@@ -1085,6 +1085,25 @@ struct WebauthnAuthenticateFinishResponse {
     mxid: String,
 }
 
+/// Gather DID hints from the request's `aqua_did_hint` cookies and `siwx_user`
+/// login session (in order of trust). Used by unified-RP verification endpoints.
+async fn request_did_hints(
+    state: &AppState,
+    cookies: &Option<TypedHeader<headers::Cookie>>,
+    request_headers: &axum::http::HeaderMap,
+) -> Vec<aqua_auth::DidHint> {
+    let mut hints: Vec<aqua_auth::DidHint> = Vec::new();
+    for value in request_headers.get_all(axum::http::header::COOKIE) {
+        if let Ok(raw) = value.to_str() {
+            hints.extend(aqua_auth::hints_from_cookie_header(raw));
+        }
+    }
+    if let Some(did) = user_session_scope_did(&state.redis_client, cookies, false).await {
+        hints.extend(aqua_auth::DidHint::parse(&did));
+    }
+    hints
+}
+
 async fn webauthn_authenticate_finish(
     State(state): State<AppState>,
     cookies: Option<TypedHeader<headers::Cookie>>,
@@ -1097,21 +1116,7 @@ async fn webauthn_authenticate_finish(
     // Hints for the unified login, in order of trust: the `aqua_did_hint`
     // cookies, then the `siwx_user` session DID. A hint only ever picks among
     // the two keys the assertion itself recovers.
-    let mut hints: Vec<aqua_auth::DidHint> = Vec::new();
-    for value in request_headers.get_all(axum::http::header::COOKIE) {
-        if let Ok(raw) = value.to_str() {
-            hints.extend(aqua_auth::hints_from_cookie_header(raw));
-        }
-    }
-    if let Some(did) = user_session_scope_did(
-        &state.redis_client,
-        &Some(TypedHeader(cookies.clone())),
-        false,
-    )
-    .await
-    {
-        hints.extend(aqua_auth::DidHint::parse(&did));
-    }
+    let hints = request_did_hints(&state, &Some(TypedHeader(cookies)), &request_headers).await;
 
     let step = wa::authenticate_finish_step(
         &state.redis_client,
@@ -1414,11 +1419,12 @@ async fn account_page_handler(
             .map(|s| s.csrf),
         None => None,
     };
-    account::account_page_inner(
+    account::account_page_with_rp(
         query,
         state.config.base_url.as_str(),
         csrf.as_deref(),
         &legal_footer(&state.config),
+        state.rp_dispatch.unified.is_some(),
     )
 }
 
@@ -1529,25 +1535,42 @@ async fn account_passkey_start_handler(
     if action.is_empty() {
         return Err(CustomError::BadRequest("Missing action".to_string()));
     }
+    let legacy = payload
+        .get("legacy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let force_all = payload_force_all(&payload);
     let session_id = format!("account_passkey_{}", uuid::Uuid::new_v4());
     // Identity-scope the account re-auth picker to the OWNER's own passkeys when their
     // opaque `siwx_user` login cookie is present (Path=/ reaches this endpoint). The
     // offer is never the security check: `reject_if_new_identity` + the proven DID at
     // `/account/passkey/finish` enforce account ownership. Degrade open: absent/forged/
     // expired cookie or the `{"all":true}` escape hatch -> None -> usernameless.
-    let scope_did =
-        user_session_scope_did(&state.redis_client, &cookies, payload_force_all(&payload)).await;
+    let scope_did = user_session_scope_did(&state.redis_client, &cookies, force_all).await;
+    if state.rp_dispatch.unified.is_some() {
+        let marker = if legacy {
+            siwx_oidc::state::CanonicalState::OwnedAcctPasskeyLegacyFallback
+        } else {
+            siwx_oidc::state::CanonicalState::OwnedAcctPasskeyUnifiedStart
+        };
+        siwx_oidc::state::emit_state_marker(
+            marker,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
+    }
     let rcr = wa::authenticate_start(
         &state.rp_dispatch,
         &state.redis_client,
         &session_id,
         scope_did.as_deref(),
-        true,
+        legacy,
     )
     .await?;
     let mut value = serde_json::to_value(&rcr)
         .map_err(|e| anyhow::anyhow!("Failed to serialize challenge: {}", e))?;
     value["session_id"] = serde_json::json!(session_id);
+    value["linked_passkey_login"] = serde_json::json!(state.rp_dispatch.unified.is_some());
     if let Some(mxid) = detected_mxid_for(
         state.synapse_client.as_deref(),
         state.config.matrix_server_name.as_deref(),
@@ -1562,8 +1585,10 @@ async fn account_passkey_start_handler(
 
 async fn account_passkey_finish_handler(
     State(state): State<AppState>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
+    request_headers: axum::http::HeaderMap,
     Json(payload): Json<serde_json::Value>,
-) -> Result<(axum::http::HeaderMap, Json<account::AccountActionResponse>), CustomError> {
+) -> Result<axum::response::Response, CustomError> {
     let action = payload
         .get("action")
         .and_then(|v| v.as_str())
@@ -1580,23 +1605,45 @@ async fn account_passkey_finish_handler(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let hints = request_did_hints(&state, &cookies, &request_headers).await;
     let synapse = state.synapse_client.as_deref();
     let req = account::AccountPasskeyFinishRequest {
         action,
         device_id,
         credential: payload.clone(),
     };
-    let authed = account::account_passkey_finish(
+    let outcome = account::account_passkey_finish(
         &state.redis_client,
         session_id,
-        &state.rp_id,
-        &state.rp_origin,
+        &state.rp_dispatch,
+        &hints,
         req,
         synapse,
         state.config.matrix_server_name.as_deref(),
     )
     .await?;
-    authed_action_response(&state, authed).await
+    match outcome {
+        account::AccountPasskeyFinishOutcome::NeedSecondAssertion(options) => {
+            Ok(Json(serde_json::json!({
+                "ok": false,
+                "need_second_assertion": true,
+                "options": options,
+            }))
+            .into_response())
+        }
+        account::AccountPasskeyFinishOutcome::Done {
+            authed,
+            hint_cookie,
+        } => {
+            let (mut headers, json) = authed_action_response(&state, authed).await?;
+            if let Some(cookie) =
+                hint_cookie.and_then(|c| axum::http::HeaderValue::from_str(&c).ok())
+            {
+                headers.append(axum::http::header::SET_COOKIE, cookie);
+            }
+            Ok((headers, json).into_response())
+        }
+    }
 }
 
 // -- Application entry point -----------------------------------------------
@@ -3676,5 +3723,560 @@ mod headless_client_interop_tests {
                 .expect_err("the stub server has no /sign_in");
             assert!(!is_unknown_client(&error), "{redirect}: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod account_passkey_two_rp_tests {
+    //! Two-RP `/account/passkey/{start,finish}` tests (M2, H0 / Grok D1).
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    const TWO_RP_BASE: &str = "https://dev.siwx.inblock.io";
+    const UNIFIED_RP: &str = "inblock.io";
+    const LEGACY_RP: &str = "dev.siwx.inblock.io";
+
+    fn two_rp_state_with_synapse(
+        redis: RedisClient,
+        synapse: Option<Arc<SynapseClient>>,
+    ) -> AppState {
+        let base = url::Url::parse(TWO_RP_BASE).unwrap();
+        let (wa_config, rp_dispatch) =
+            wa::build_rp_dispatch(&base, Some(UNIFIED_RP), Some(TWO_RP_BASE), Some(LEGACY_RP))
+                .expect("build two-RP dispatch");
+        assert!(rp_dispatch.unified.is_some());
+        AppState {
+            signing_key: Arc::new(EcdsaSigningKey::generate()),
+            retired_verification_keys: Arc::new(Vec::new()),
+            config: config::Config {
+                base_url: base,
+                rp_id: Some(UNIFIED_RP.to_string()),
+                rp_origin: Some(TWO_RP_BASE.to_string()),
+                legacy_rp_id: Some(LEGACY_RP.to_string()),
+                matrix_server_name: Some("matrix.inblock.io".to_string()),
+                ens_api_url: None,
+                eth_provider: None,
+                ..config::Config::default()
+            },
+            redis_client: redis,
+            webauthn: Arc::new(wa_config.webauthn),
+            rp_id: wa_config.rp_id,
+            rp_origin: wa_config.rp_origin,
+            rp_dispatch: Arc::new(rp_dispatch),
+            synapse_client: synapse,
+        }
+    }
+
+    fn two_rp_state(redis: RedisClient) -> AppState {
+        two_rp_state_with_synapse(redis, None)
+    }
+
+    fn single_rp_state(redis: RedisClient) -> AppState {
+        let base = url::Url::parse(TWO_RP_BASE).unwrap();
+        let (wa_config, rp_dispatch) =
+            wa::build_rp_dispatch(&base, None, None, None).expect("build single-RP dispatch");
+        assert!(rp_dispatch.unified.is_none());
+        AppState {
+            signing_key: Arc::new(EcdsaSigningKey::generate()),
+            retired_verification_keys: Arc::new(Vec::new()),
+            config: config::Config {
+                base_url: base,
+                matrix_server_name: Some("matrix.inblock.io".to_string()),
+                ens_api_url: None,
+                eth_provider: None,
+                ..config::Config::default()
+            },
+            redis_client: redis,
+            webauthn: Arc::new(wa_config.webauthn),
+            rp_id: wa_config.rp_id,
+            rp_origin: wa_config.rp_origin,
+            rp_dispatch: Arc::new(rp_dispatch),
+            synapse_client: None,
+        }
+    }
+
+    async fn seed_legacy_passkey(redis: &RedisClient, pk: &aqua_auth::SoftPasskey) -> String {
+        let cred_b64 = URL_SAFE_NO_PAD.encode(&pk.credential_id);
+        let spki = pk.spki_der();
+        assert_eq!(spki.len(), 91);
+        assert_eq!(spki[26], 0x04);
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/passkey_webauthn_rs_0_6_0_dev.json"
+        ))
+        .unwrap();
+        fixture["cred"]["cred_id"] = serde_json::json!(cred_b64);
+        fixture["cred"]["cred"]["key"]["EC_EC2"]["x"] =
+            serde_json::json!(URL_SAFE_NO_PAD.encode(&spki[27..59]));
+        fixture["cred"]["cred"]["key"]["EC_EC2"]["y"] =
+            serde_json::json!(URL_SAFE_NO_PAD.encode(&spki[59..91]));
+        redis
+            .set_raw(
+                &format!("webauthn:credential/{cred_b64}"),
+                &fixture.to_string(),
+            )
+            .await
+            .unwrap();
+        redis.index_add_passkey(&pk.did(), &cred_b64).await.unwrap();
+        cred_b64
+    }
+
+    async fn serve_account_passkey(state: AppState) -> String {
+        let app = Router::new()
+            .route(
+                "/account/passkey/start",
+                post(account_passkey_start_handler),
+            )
+            .route(
+                "/account/passkey/finish",
+                post(account_passkey_finish_handler),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    fn pkc_json(a: &aqua_auth::AssertionJson) -> serde_json::Value {
+        serde_json::json!({
+            "id": a.id,
+            "rawId": a.raw_id,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": a.response.authenticator_data,
+                "clientDataJSON": a.response.client_data_json,
+                "signature": a.response.signature,
+                "userHandle": a.response.user_handle,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn account_passkey_start_returns_unified_rp_id_in_two_rp_mode() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis)).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["publicKey"]["rpId"], UNIFIED_RP,
+            "two-RP /account/passkey/start must default to unified rpId ({UNIFIED_RP}), got: {body}"
+        );
+        assert_eq!(body["linked_passkey_login"], true);
+    }
+
+    #[tokio::test]
+    async fn account_passkey_finish_accepts_unified_assertion_with_did_hint_cookie() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis)).await;
+        let client = reqwest::Client::new();
+        let start: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session_id = start["session_id"].as_str().unwrap().to_string();
+        let ch_b64 = start["publicKey"]["challenge"].as_str().unwrap();
+        let challenge = URL_SAFE_NO_PAD.decode(ch_b64).unwrap();
+
+        let pk = aqua_auth::SoftPasskey::new_seeded(201, UNIFIED_RP);
+        let assertion = pk.assert(&aqua_auth::AssertOpts::new(&challenge, TWO_RP_BASE));
+        let mut body = pkc_json(&assertion);
+        body["action"] = serde_json::json!("org.matrix.profile");
+        body["session_id"] = serde_json::json!(session_id);
+
+        let hint_val = format!("aqua_did_hint={}", pk.did());
+        let resp = client
+            .post(format!("{base}/account/passkey/finish"))
+            .header(header::COOKIE, hint_val)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "unified assertion with aqua_did_hint must succeed, got {status}: {text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["status"], "completed");
+        assert_eq!(json["kind"], "profile");
+    }
+
+    #[tokio::test]
+    async fn account_passkey_finish_without_hint_returns_need_second_assertion_without_side_effects(
+    ) {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis)).await;
+        let client = reqwest::Client::new();
+        let start: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session_id = start["session_id"].as_str().unwrap().to_string();
+        let challenge = URL_SAFE_NO_PAD
+            .decode(start["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+
+        let pk = aqua_auth::SoftPasskey::new_seeded(202, UNIFIED_RP);
+        let assertion = pk.assert(&aqua_auth::AssertOpts::new(&challenge, TWO_RP_BASE));
+        let mut body = pkc_json(&assertion);
+        body["action"] = serde_json::json!("org.matrix.profile");
+        body["session_id"] = serde_json::json!(session_id);
+
+        // Tap 1 without hint -> 200 NeedSecondAssertion, zero cookies, zero side effects
+        let resp1 = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status1 = resp1.status();
+        let set_cookies1: Vec<String> = resp1
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        let text1 = resp1.text().await.unwrap();
+        assert_eq!(
+            status1,
+            StatusCode::OK,
+            "tap 1 without hint must return HTTP 200 NeedSecondAssertion, got {status1}: {text1}"
+        );
+        let json1: serde_json::Value = serde_json::from_str(&text1).unwrap();
+        assert_eq!(json1["ok"], false);
+        assert_eq!(json1["need_second_assertion"], true);
+        assert!(
+            set_cookies1.is_empty(),
+            "NeedSecondAssertion must set ZERO cookies, got {set_cookies1:?}"
+        );
+
+        // Tap 2 with same session_id -> completed + acct_session + siwx_user + aqua_did_hint
+        let ch2 = URL_SAFE_NO_PAD
+            .decode(json1["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let assertion2 = pk.assert(&aqua_auth::AssertOpts::new(&ch2, TWO_RP_BASE));
+        let mut body2 = pkc_json(&assertion2);
+        body2["action"] = serde_json::json!("org.matrix.profile");
+        body2["session_id"] = serde_json::json!(session_id);
+
+        let resp2 = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&body2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let set_cookies2: Vec<String> = resp2
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(set_cookies2.iter().any(|c| c.starts_with("acct_session=")));
+        assert!(set_cookies2.iter().any(|c| c.starts_with("siwx_user=")));
+        assert!(set_cookies2.iter().any(|c| c.starts_with("aqua_did_hint=")));
+        let json2: serde_json::Value = resp2.json().await.unwrap();
+        assert_eq!(json2["status"], "completed");
+        assert_eq!(json2["kind"], "profile");
+    }
+
+    #[tokio::test]
+    async fn account_passkey_switching_to_different_key_with_foreign_hint_falls_through_to_second_assertion(
+    ) {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis)).await;
+        let client = reqwest::Client::new();
+        let start: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile", "all": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(start.get("detected_mxid").is_none());
+        let session_id = start["session_id"].as_str().unwrap().to_string();
+        let challenge = URL_SAFE_NO_PAD
+            .decode(start["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+
+        let other_hint_pk = aqua_auth::SoftPasskey::new_seeded(203, UNIFIED_RP);
+        let actual_pk = aqua_auth::SoftPasskey::new_seeded(204, UNIFIED_RP);
+        let assertion = actual_pk.assert(&aqua_auth::AssertOpts::new(&challenge, TWO_RP_BASE));
+        let mut body = pkc_json(&assertion);
+        body["action"] = serde_json::json!("org.matrix.profile");
+        body["session_id"] = serde_json::json!(session_id);
+
+        // Foreign aqua_did_hint must NOT block: must fall through to NeedSecondAssertion.
+        let resp1 = client
+            .post(format!("{base}/account/passkey/finish"))
+            .header(
+                header::COOKIE,
+                format!("aqua_did_hint={}", other_hint_pk.did()),
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let json1: serde_json::Value = resp1.json().await.unwrap();
+        assert_eq!(json1["need_second_assertion"], true);
+
+        let ch2 = URL_SAFE_NO_PAD
+            .decode(json1["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let assertion2 = actual_pk.assert(&aqua_auth::AssertOpts::new(&ch2, TWO_RP_BASE));
+        let mut body2 = pkc_json(&assertion2);
+        body2["action"] = serde_json::json!("org.matrix.profile");
+        body2["session_id"] = serde_json::json!(session_id);
+        let resp2 = client
+            .post(format!("{base}/account/passkey/finish"))
+            .header(
+                header::COOKIE,
+                format!("aqua_did_hint={}", other_hint_pk.did()),
+            )
+            .json(&body2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let set_cookies2: Vec<String> = resp2
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        let hint_cookie = set_cookies2
+            .iter()
+            .find(|c| c.starts_with("aqua_did_hint="))
+            .expect("tap 2 mints new aqua_did_hint");
+        assert!(hint_cookie.contains(&actual_pk.did()));
+    }
+
+    #[tokio::test]
+    async fn account_passkey_legacy_fallback_and_escape_hatch_and_single_rp() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let pk_legacy = aqua_auth::SoftPasskey::new_seeded(205, LEGACY_RP);
+        let cred_b64 = seed_legacy_passkey(&redis, &pk_legacy).await;
+        let user_tok = redis.create_user_session(&pk_legacy.did()).await.unwrap();
+
+        let base = serve_account_passkey(two_rp_state(redis.clone())).await;
+        let client = reqwest::Client::new();
+
+        // Scoped legacy fallback -> rpId = LEGACY_RP, allowCredentials has seeded key, detected_mxid present.
+        let scoped: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .header(header::COOKIE, format!("siwx_user={user_tok}"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile", "legacy": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scoped["publicKey"]["rpId"], LEGACY_RP);
+        assert_eq!(scoped["linked_passkey_login"], true);
+        assert!(scoped.get("detected_mxid").is_some());
+        assert_eq!(
+            scoped["publicKey"]["allowCredentials"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Escape hatch all=true on legacy -> scope_did forced to None (no allowCredentials, no detected_mxid).
+        let unscoped: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .header(header::COOKIE, format!("siwx_user={user_tok}"))
+            .json(
+                &serde_json::json!({ "action": "org.matrix.profile", "legacy": true, "all": true }),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unscoped["publicKey"]["rpId"], LEGACY_RP);
+        assert!(unscoped.get("detected_mxid").is_none());
+        assert!(unscoped["publicKey"]["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Legacy finish succeeds, sets acct_session + siwx_user, does NOT set aqua_did_hint.
+        let session_id = unscoped["session_id"].as_str().unwrap().to_string();
+        let ch = URL_SAFE_NO_PAD
+            .decode(unscoped["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let assertion = pk_legacy.assert(&aqua_auth::AssertOpts::new(&ch, TWO_RP_BASE));
+        let mut body = pkc_json(&assertion);
+        body["action"] = serde_json::json!("org.matrix.profile");
+        body["session_id"] = serde_json::json!(session_id);
+        let fin = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin.status(), StatusCode::OK);
+        let cookies: Vec<String> = fin
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(cookies.iter().any(|c| c.starts_with("acct_session=")));
+        assert!(cookies.iter().any(|c| c.starts_with("siwx_user=")));
+        assert!(!cookies.iter().any(|c| c.starts_with("aqua_did_hint=")));
+
+        // Single-RP unchanged: linked_passkey_login is false and rpId is LEGACY_RP.
+        let single_base = serve_account_passkey(single_rp_state(redis.clone())).await;
+        let single_start: serde_json::Value = client
+            .post(format!("{single_base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(single_start["publicKey"]["rpId"], LEGACY_RP);
+        assert_eq!(single_start["linked_passkey_login"], false);
+
+        redis
+            .del_raw(&format!("webauthn:credential/{cred_b64}"))
+            .await
+            .ok();
+        redis
+            .index_remove_passkey(&pk_legacy.did(), &cred_b64)
+            .await
+            .ok();
+        redis.revoke_own_sessions(&pk_legacy.did()).await.ok();
+    }
+
+    #[tokio::test]
+    async fn account_passkey_unified_enforces_guest_new_identity_and_deactivated_gates() {
+        use std::collections::HashSet;
+
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let pk_existing = aqua_auth::SoftPasskey::new_seeded(206, UNIFIED_RP);
+        let pk_new = aqua_auth::SoftPasskey::new_seeded(207, UNIFIED_RP);
+        let pk_deact = aqua_auth::SoftPasskey::new_seeded(208, UNIFIED_RP);
+        let pk_guest = aqua_auth::SoftPasskey::new_seeded(209, UNIFIED_RP);
+
+        let lp_existing = siwx_oidc::mxid::localpart_for(&pk_existing.did());
+        let lp_deact = siwx_oidc::mxid::localpart_for(&pk_deact.did());
+        let lp_guest = siwx_oidc::mxid::localpart_for(&pk_guest.did());
+
+        let (synapse, handle) = account::gate_test_helpers::spawn_gate_homeserver(
+            HashSet::from([lp_existing, lp_deact.clone(), lp_guest.clone()]),
+            HashSet::from([lp_deact]),
+        )
+        .await;
+
+        let guest_key = siwx_oidc::db::guest_invites::guest_account_key(&lp_guest);
+        redis.sadd_raw_for_test(&guest_key, "x").await;
+
+        let base = serve_account_passkey(two_rp_state_with_synapse(
+            redis.clone(),
+            Some(Arc::new(synapse)),
+        ))
+        .await;
+        let client = reqwest::Client::new();
+
+        async fn finish_unified(
+            client: &reqwest::Client,
+            base: &str,
+            pk: &aqua_auth::SoftPasskey,
+            action: &str,
+        ) -> reqwest::Response {
+            let start: serde_json::Value = client
+                .post(format!("{base}/account/passkey/start"))
+                .json(&serde_json::json!({ "action": action }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sid = start["session_id"].as_str().unwrap().to_string();
+            let ch = URL_SAFE_NO_PAD
+                .decode(start["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap();
+            let assertion = pk.assert(&aqua_auth::AssertOpts::new(&ch, TWO_RP_BASE));
+            let mut body = pkc_json(&assertion);
+            body["action"] = serde_json::json!(action);
+            body["session_id"] = serde_json::json!(sid);
+            client
+                .post(format!("{base}/account/passkey/finish"))
+                .header(header::COOKIE, format!("aqua_did_hint={}", pk.did()))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        // 1. Guest DID refused with 403 guest_identity.
+        let r_guest = finish_unified(&client, &base, &pk_guest, "org.matrix.profile").await;
+        assert_eq!(r_guest.status(), StatusCode::FORBIDDEN);
+
+        // 2. New identity (no Synapse account) refused.
+        let r_new = finish_unified(&client, &base, &pk_new, "org.matrix.profile").await;
+        assert_eq!(r_new.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Deactivated account refused (401 Unauthorized) on normal action, EXEMPT on Reactivate.
+        let r_deact = finish_unified(&client, &base, &pk_deact, "org.matrix.profile").await;
+        assert_eq!(r_deact.status(), StatusCode::UNAUTHORIZED);
+
+        let r_react =
+            finish_unified(&client, &base, &pk_deact, "io.inblock.account_reactivate").await;
+        assert_eq!(
+            r_react.status(),
+            StatusCode::OK,
+            "Reactivate must be exempt from reject_if_deactivated on unified path"
+        );
+
+        // 4. Existing active account succeeds.
+        let r_ok = finish_unified(&client, &base, &pk_existing, "org.matrix.profile").await;
+        assert_eq!(r_ok.status(), StatusCode::OK);
+
+        redis.del_raw(&guest_key).await.ok();
+        handle.abort();
     }
 }
