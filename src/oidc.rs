@@ -1475,77 +1475,117 @@ async fn token_device_code(
                 ),
             }
 
-            // Resolve ONCE (grandfathering decision) and reuse it for both
-            // provisioning and TokenMetadata.username, exactly like sign_in.
-            // Best-effort: a Synapse hiccup degrades to the legacy localpart
-            // (never modern — see resolve_identity_or_legacy's fail-safe
-            // direction), matching the pre-existing degraded-provisioning path.
-            let resolved = crate::localpart::resolve_identity_or_legacy(&did, synapse_client).await;
-            // A code that names its account (`login_hint`) is redeemed only for that
-            // account. The approval checked it with the fallible resolver; this one
-            // degrades to the legacy localpart on a fault, which for an account on the
-            // modern localpart names another account. A mismatch issues nothing: on a
-            // degraded answer the claim is released and a later poll tries again,
-            // otherwise the code is refused and deleted.
-            if crate::device_auth::names_another_account(
-                entry.expected_mxid.as_deref(),
-                &resolved.localpart,
-            ) {
-                if let Err(e) = db_client.release_device_code_claim(&dc).await {
-                    warn!(error = %e, "device_code grant: could not release the claim");
-                }
-                if resolved.degraded {
-                    return Err(device_code_error(
-                        "temporarily_unavailable",
-                        DEVICE_PROVISIONING_UNAVAILABLE_MSG,
+            let modern_lp = siwx_oidc::mxid::localpart_for(&did);
+            match db_client.begin_member_provision_guard(&modern_lp).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(
+                        did = %did,
+                        "device_code grant: provisioning blocked by active link-guest provisioning lock"
+                    );
+                    if let Err(e) = db_client.release_device_code_claim(&dc).await {
+                        warn!(error = %e, "device_code grant: could not release the claim");
+                    }
+                    return Err(CustomError::ServiceUnavailable(
+                        MEMBER_PROVISION_GUARD_CONTENDED_MSG.to_string(),
                     ));
                 }
-                warn!(did = %did, "device_code grant: the approving identity is not the account the request names");
-                let _ = db_client.delete_device_code(&device_ref).await;
-                let _ = db_client.delete_user_code_mapping(&entry).await;
-                return Err(device_code_error(
-                    "access_denied",
-                    "The request was approved by an account other than the one it names.",
-                ));
+                Err(e) => {
+                    warn!(
+                        did = %did,
+                        error = %e,
+                        "device_code grant: failed to acquire member provisioning guard"
+                    );
+                    if let Err(re) = db_client.release_device_code_claim(&dc).await {
+                        warn!(error = %re, "device_code grant: could not release the claim");
+                    }
+                    return Err(CustomError::ServiceUnavailable(
+                        MEMBER_PROVISION_GUARD_UNAVAILABLE_MSG.to_string(),
+                    ));
+                }
             }
-            // Same DID publication as the wallet/passkey login path: the QR
-            // flow provisions a real session for a real identity, so it must
-            // publish (and re-assert) the same attested field. Both call sites
-            // route through `provision_synapse_device_with`, which publishes through
-            // `provision_synapse_account`, so there is no other place this could
-            // be forgotten.
-            let publication = DidPublication {
-                key: signing_key,
-                issuer: config.base_url.as_str(),
-            };
-            // Named after the client that started the grant, like sign_in.
-            let device_name = device_display_name(&client_id, client.as_ref());
-            // The client's proposal goes in as is, so provisioning mints the id
-            // when there is none and can tell a minted id (new, so it is named)
-            // from a client-supplied one (maybe renamed by the user, so named
-            // only when confirmed new). Without a Synapse client nothing is
-            // provisioned and the id is minted here, for the token scope alone.
-            // SS4 flag 2 (8.27): no grant without a Synapse device, as at `sign_in`. A failed
-            // upsert answers `temporarily_unavailable` before the cross-signing reset window
-            // is armed and issues nothing; the claim is released, so the still-approved code
-            // is redeemed by a later poll once the homeserver is back (the code expires as
-            // usual otherwise). Flag 2 off keeps today's warning.
-            // Clear any lingering plain-link guest retry fence before and after ordinary
-            // member provisioning so a subsequent link-guest attempt can never mistake
-            // this member account for its own half-created retry.
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            let provision_result = provision_synapse_device_with(
-                &did,
-                &resolved,
-                synapse_client,
-                &device_name,
-                proposed_device_id.as_deref(),
-                config.matrix_server_name.as_deref(),
-                Some(&publication),
-                config.refuse_deleted_device_ids,
-            )
+
+            let guarded_provision = async {
+                // Resolve ONCE (grandfathering decision) and reuse it for both
+                // provisioning and TokenMetadata.username, exactly like sign_in.
+                // Best-effort: a Synapse hiccup degrades to the legacy localpart
+                // (never modern — see resolve_identity_or_legacy's fail-safe
+                // direction), matching the pre-existing degraded-provisioning path.
+                let resolved =
+                    crate::localpart::resolve_identity_or_legacy(&did, synapse_client).await;
+                // A code that names its account (`login_hint`) is redeemed only for that
+                // account. The approval checked it with the fallible resolver; this one
+                // degrades to the legacy localpart on a fault, which for an account on the
+                // modern localpart names another account. A mismatch issues nothing: on a
+                // degraded answer the claim is released and a later poll tries again,
+                // otherwise the code is refused and deleted.
+                if crate::device_auth::names_another_account(
+                    entry.expected_mxid.as_deref(),
+                    &resolved.localpart,
+                ) {
+                    if let Err(e) = db_client.release_device_code_claim(&dc).await {
+                        warn!(error = %e, "device_code grant: could not release the claim");
+                    }
+                    if resolved.degraded {
+                        return Err(device_code_error(
+                            "temporarily_unavailable",
+                            DEVICE_PROVISIONING_UNAVAILABLE_MSG,
+                        ));
+                    }
+                    warn!(did = %did, "device_code grant: the approving identity is not the account the request names");
+                    let _ = db_client.delete_device_code(&device_ref).await;
+                    let _ = db_client.delete_user_code_mapping(&entry).await;
+                    return Err(device_code_error(
+                        "access_denied",
+                        "The request was approved by an account other than the one it names.",
+                    ));
+                }
+                // Same DID publication as the wallet/passkey login path: the QR
+                // flow provisions a real session for a real identity, so it must
+                // publish (and re-assert) the same attested field. Both call sites
+                // route through `provision_synapse_device_with`, which publishes through
+                // `provision_synapse_account`, so there is no other place this could
+                // be forgotten.
+                let publication = DidPublication {
+                    key: signing_key,
+                    issuer: config.base_url.as_str(),
+                };
+                // Named after the client that started the grant, like sign_in.
+                let device_name = device_display_name(&client_id, client.as_ref());
+                // The client's proposal goes in as is, so provisioning mints the id
+                // when there is none and can tell a minted id (new, so it is named)
+                // from a client-supplied one (maybe renamed by the user, so named
+                // only when confirmed new). Without a Synapse client nothing is
+                // provisioned and the id is minted here, for the token scope alone.
+                // SS4 flag 2 (8.27): no grant without a Synapse device, as at `sign_in`. A failed
+                // upsert answers `temporarily_unavailable` before the cross-signing reset window
+                // is armed and issues nothing; the claim is released, so the still-approved code
+                // is redeemed by a later poll once the homeserver is back (the code expires as
+                // usual otherwise). Flag 2 off keeps today's warning.
+                let provision_result = provision_synapse_device_with(
+                    &did,
+                    &resolved,
+                    synapse_client,
+                    &device_name,
+                    proposed_device_id.as_deref(),
+                    config.matrix_server_name.as_deref(),
+                    Some(&publication),
+                    config.refuse_deleted_device_ids,
+                )
+                .await;
+                Ok((resolved, provision_result))
+            }
             .await;
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
+
+            if let Err(e) = db_client.end_member_provision_guard(&modern_lp).await {
+                warn!(
+                    did = %did,
+                    error = %e,
+                    "device_code grant: failed to release member provisioning guard (expires on its own)"
+                );
+            }
+
+            let (resolved, provision_result) = guarded_provision?;
             let (dev_id, created_device) = match provision_result {
                 Ok(Some(device)) => (device.id, device.created),
                 Ok(None) => (resolve_device_id(proposed_device_id.as_deref()), false),
@@ -3756,30 +3796,73 @@ async fn provision_synapse_device_with(
     }))
 }
 
-/// Best-effort invalidation of any lingering `link_guest:acct_checked` retry fence
-/// whenever an ordinary (non-link-guest) sign-in provisions or touches a Synapse account.
-/// Clearing both the resolved localpart and the modern localpart (when different) ensures
-/// a subsequent link-guest attempt can never mistake a newly created member account for
-/// its own half-made retry.
-async fn clear_link_guest_acct_checked_for_member(
+const MEMBER_PROVISION_GUARD_CONTENDED_MSG: &str = "Sign-in is temporarily unavailable \
+    because account provisioning is already in progress. Please try again shortly.";
+const MEMBER_PROVISION_GUARD_UNAVAILABLE_MSG: &str =
+    "Sign-in is temporarily unavailable. Please try again shortly.";
+
+/// Run an ordinary (non-link-guest) provisioning closure under the shared Redis
+/// reader-writer guard keyed on the DID's modern localpart (`link_guest:member_inflight:{lp}`).
+///
+/// - Multiple concurrent ordinary member logins share the guard without blocking each other.
+/// - While `link_guest:prov_lock:{lp}` is held by an active plain-link guest provisioning,
+///   acquiring the guard returns `Ok(false)` and this helper fails closed before `f` runs.
+/// - Acquiring the guard atomically clears any lingering `link_guest:acct_checked:{lp}`
+///   retry fence, and releasing it decrements the refcount (deleting the key at `<= 0`) and
+///   defensively clears `link_guest:acct_checked:{lp}` on both `Ok` and `Err`.
+async fn with_member_provision_guard<T, F, Fut>(
     db_client: &DBClientType,
     did: &str,
-    localpart: &str,
-) {
-    let _ = db_client.clear_link_guest_acct_checked(localpart).await;
-    let modern = siwx_oidc::mxid::localpart_for(did);
-    if modern != localpart {
-        let _ = db_client.clear_link_guest_acct_checked(&modern).await;
+    path: &str,
+    on_unavailable: impl FnOnce(&str) -> CustomError,
+    f: F,
+) -> Result<T, CustomError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, CustomError>>,
+{
+    let modern_lp = siwx_oidc::mxid::localpart_for(did);
+    match db_client.begin_member_provision_guard(&modern_lp).await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                did = %did,
+                path = path,
+                "ordinary provisioning blocked by active link-guest provisioning lock"
+            );
+            return Err(on_unavailable(MEMBER_PROVISION_GUARD_CONTENDED_MSG));
+        }
+        Err(e) => {
+            warn!(
+                did = %did,
+                path = path,
+                error = %e,
+                "ordinary provisioning failed to acquire member provisioning guard"
+            );
+            return Err(on_unavailable(MEMBER_PROVISION_GUARD_UNAVAILABLE_MSG));
+        }
     }
+    let res = f().await;
+    if let Err(e) = db_client.end_member_provision_guard(&modern_lp).await {
+        warn!(
+            did = %did,
+            path = path,
+            error = %e,
+            "ordinary provisioning failed to release member provisioning guard (expires on its own)"
+        );
+    }
+    res
 }
 
 /// Fail-closed provisioning for a plain-link meeting guest
 /// (`user_type = io.inblock.link_guest`).
 ///
 /// Kept deliberately separate from [`provision_synapse_account`]:
-/// - Serialized per localpart via `link_guest:prov_lock:{localpart}` (`SET NX EX 30`) so
-///   concurrent tabs never race on account creation and concurrent `/guest/redeem` calls
-///   see the lock atomically in Redis and refuse with `did_in_use`.
+/// - Serialized per localpart via an atomic Redis reader-writer guard
+///   (`link_guest:prov_lock:{localpart}` vs `link_guest:member_inflight:{localpart}`) so
+///   concurrent tabs never race on account creation, ordinary member provisioning and
+///   link-guest provisioning mutually exclude each other, and concurrent `/guest/redeem`
+///   calls see the lock atomically in Redis and refuse with `did_in_use`.
 /// - `user_type` is written ONLY at account creation (or on retry of this server's own
 ///   half-created account guarded by `link_guest:acct_checked:{localpart}`), strictly
 ///   BEFORE any device is upserted and BEFORE any authorization code is issued.
@@ -4711,14 +4794,27 @@ pub async fn sign_in(
             // no cross-signing reset armed. The localpart comes from the fallible
             // resolver: a guessed one would index the grant under a name the user's
             // revocation never names.
-            let resolved = resolve_generic_identity(&did, synapse_client).await?;
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            if let Some(synapse) = synapse_client {
-                provision_synapse_account(&did, &resolved, synapse, server_name, did_publication)
-                    .await;
-            }
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            (resolved.localpart.clone(), None)
+            with_member_provision_guard(
+                db_client,
+                &did,
+                "sign_in(resource)",
+                |msg| CustomError::ServiceUnavailable(msg.to_string()),
+                || async {
+                    let resolved = resolve_generic_identity(&did, synapse_client).await?;
+                    if let Some(synapse) = synapse_client {
+                        provision_synapse_account(
+                            &did,
+                            &resolved,
+                            synapse,
+                            server_name,
+                            did_publication,
+                        )
+                        .await;
+                    }
+                    Ok((resolved.localpart, None))
+                },
+            )
+            .await?
         }
         ClientClass::Matrix if is_link_guest => {
             provision_link_guest(
@@ -4737,50 +4833,69 @@ pub async fn sign_in(
         ClientClass::Matrix => {
             let device_name = device_display_name(&request.client_id, Some(&client));
 
-            // Extract a client-proposed device_id from the bound request's scope (if any).
-            // Validated (and the pre-claim check made) before the deactivation gate.
-            // Resolve ONCE (grandfathering decision), and reuse the result as the
-            // single source of truth for both provisioning and the CodeEntry the
-            // eventual /token exchange reads back. Best-effort: a Synapse hiccup here
-            // must not fail sign-in, so an error degrades to the legacy localpart
-            // (never the modern one; see resolve_identity_or_legacy's fail-safe
-            // direction) exactly like the pre-existing degraded-provisioning path.
-            //
-            // ORDERING (2026-09-13 audit): `reject_if_deactivated` above has already
-            // failed closed on a persistent probe error, so on THIS path the `degraded`
-            // fallback covers only the residual window: a fault arriving between that
-            // gate's probe and this one. That is deliberate and must not be "fixed" by
-            // reordering: the full argument, including the deactivation bypass a swap
-            // would open and the paths that do exercise `degraded` freely, is at the
-            // gate's call site above.
-            let resolved = crate::localpart::resolve_identity_or_legacy(&did, synapse_client).await;
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            // SS4 flag 2 (8.27): no grant without a Synapse device. A failed upsert
-            // answers `temporarily_unavailable` before the cross-signing reset window is
-            // armed and before a code exists; flag 2 off keeps today's warning.
-            let provision_result = provision_synapse_device_with(
+            with_member_provision_guard(
+                db_client,
                 &did,
-                &resolved,
-                synapse_client,
-                &device_name,
-                proposed_device_id.as_deref(),
-                server_name,
-                did_publication,
-                refuse_deleted_ids,
-            )
-            .await;
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            let device_id = provision_result
-                .map_err(|()| {
-                    sign_in_refusal_redirect(
-                        &redirect_uri,
-                        &request,
-                        CoreAuthErrorResponseType::TemporarilyUnavailable,
-                        DEVICE_PROVISIONING_UNAVAILABLE_MSG,
+                "sign_in(matrix)",
+                |msg| {
+                    if refuse_deleted_ids {
+                        sign_in_refusal_redirect(
+                            &redirect_uri,
+                            &request,
+                            CoreAuthErrorResponseType::TemporarilyUnavailable,
+                            msg,
+                        )
+                    } else {
+                        CustomError::ServiceUnavailable(msg.to_string())
+                    }
+                },
+                || async {
+                    // Extract a client-proposed device_id from the bound request's scope (if any).
+                    // Validated (and the pre-claim check made) before the deactivation gate.
+                    // Resolve ONCE (grandfathering decision), and reuse the result as the
+                    // single source of truth for both provisioning and the CodeEntry the
+                    // eventual /token exchange reads back. Best-effort: a Synapse hiccup here
+                    // must not fail sign-in, so an error degrades to the legacy localpart
+                    // (never the modern one; see resolve_identity_or_legacy's fail-safe
+                    // direction) exactly like the pre-existing degraded-provisioning path.
+                    //
+                    // ORDERING (2026-09-13 audit): `reject_if_deactivated` above has already
+                    // failed closed on a persistent probe error, so on THIS path the `degraded`
+                    // fallback covers only the residual window: a fault arriving between that
+                    // gate's probe and this one. That is deliberate and must not be "fixed" by
+                    // reordering: the full argument, including the deactivation bypass a swap
+                    // would open and the paths that do exercise `degraded` freely, is at the
+                    // gate's call site above.
+                    let resolved =
+                        crate::localpart::resolve_identity_or_legacy(&did, synapse_client).await;
+                    // SS4 flag 2 (8.27): no grant without a Synapse device. A failed upsert
+                    // answers `temporarily_unavailable` before the cross-signing reset window is
+                    // armed and before a code exists; flag 2 off keeps today's warning.
+                    let provision_result = provision_synapse_device_with(
+                        &did,
+                        &resolved,
+                        synapse_client,
+                        &device_name,
+                        proposed_device_id.as_deref(),
+                        server_name,
+                        did_publication,
+                        refuse_deleted_ids,
                     )
-                })?
-                .map(|device| device.id);
-            (resolved.localpart.clone(), device_id)
+                    .await;
+                    let device_id = provision_result
+                        .map_err(|()| {
+                            sign_in_refusal_redirect(
+                                &redirect_uri,
+                                &request,
+                                CoreAuthErrorResponseType::TemporarilyUnavailable,
+                                DEVICE_PROVISIONING_UNAVAILABLE_MSG,
+                            )
+                        })?
+                        .map(|device| device.id);
+                    Ok((resolved.localpart, device_id))
+                },
+            )
+            .await?
         }
         ClientClass::Generic => {
             // The scope first: checking it has no side effects. `/authorize` asked the
@@ -4788,18 +4903,31 @@ pub async fn sign_in(
             // since, before an account is created that no code will ever redeem.
             client_policy::grant_for(&client, request.scope.as_deref().unwrap_or(""))
                 .ok_or_else(|| CustomError::BadRequest(GENERIC_OPENID_REQUIRED_MSG.to_string()))?;
-            // The gate above covers a fault it sees; the fallible resolver here covers one
-            // that arrives after it, which the Matrix branch answers with the legacy guess.
-            let resolved = resolve_generic_identity(&did, synapse_client).await?;
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            if let Some(synapse) = synapse_client {
-                provision_synapse_account(&did, &resolved, synapse, server_name, did_publication)
-                    .await;
-            }
-            clear_link_guest_acct_checked_for_member(db_client, &did, &resolved.localpart).await;
-            // No device and no cross-signing reset: a generic client's token is not a
-            // Matrix session, so there is nothing for either to belong to.
-            (resolved.localpart.clone(), None)
+            with_member_provision_guard(
+                db_client,
+                &did,
+                "sign_in(generic)",
+                |msg| CustomError::ServiceUnavailable(msg.to_string()),
+                || async {
+                    // The gate above covers a fault it sees; the fallible resolver here covers one
+                    // that arrives after it, which the Matrix branch answers with the legacy guess.
+                    let resolved = resolve_generic_identity(&did, synapse_client).await?;
+                    if let Some(synapse) = synapse_client {
+                        provision_synapse_account(
+                            &did,
+                            &resolved,
+                            synapse,
+                            server_name,
+                            did_publication,
+                        )
+                        .await;
+                    }
+                    // No device and no cross-signing reset: a generic client's token is not a
+                    // Matrix session, so there is nothing for either to belong to.
+                    Ok((resolved.localpart, None))
+                },
+            )
+            .await?
         }
     };
 
@@ -19630,5 +19758,398 @@ pub(crate) mod link_guest_tests {
         );
         db.release_link_guest_prov_lock(&lp, "probe").await.unwrap();
         let _ = db.drop_guest_record(&lp).await;
+    }
+
+    /// Grok F1: while `link_guest:prov_lock:{lp}` is held, ALL FOUR ordinary provisioning
+    /// paths — Matrix `sign_in` (both `refuse_deleted_device_ids = false` and `true`),
+    /// Generic `sign_in`, Resource `sign_in`, and `device_code` `token` — fail closed with
+    /// zero `provision_user` calls, zero codes/tokens issued, and without clobbering the
+    /// active link-guest's `acct_checked` marker or lock.
+    #[tokio::test]
+    async fn grok_f1_ordinary_matrix_generic_resource_and_device_code_refused_while_link_guest_lock_held(
+    ) {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let bare = did.strip_prefix("did:key:").unwrap();
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+
+        // Hold `link_guest:prov_lock:{lp}` and set `acct_checked` as `provision_link_guest`
+        // does between `admin_get_user == None` and `admin_put_user`.
+        assert!(db
+            .acquire_link_guest_prov_lock(&lp, "link-guest-holder")
+            .await
+            .unwrap());
+        db.mark_link_guest_acct_checked(&lp).await.unwrap();
+
+        let ordinary_msg = |nonce: &str| {
+            guest_caip122_message(
+                DOMAIN,
+                bare,
+                &format!("You are signing in to {DOMAIN}."),
+                REDIRECT,
+                nonce,
+                None,
+            )
+        };
+
+        // 1a. Ordinary Matrix sign_in (refuse_deleted_ids = false) -> ServiceUnavailable.
+        {
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let msg = ordinary_msg(&nonce);
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did: did.clone(),
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CustomError::ServiceUnavailable(_))),
+                "ordinary Matrix sign_in (flag 2 off) must fail closed with ServiceUnavailable, got {res:?}"
+            );
+        }
+
+        // 1b. Ordinary Matrix sign_in (refuse_deleted_ids = true) -> temporarily_unavailable redirect.
+        {
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            let msg = ordinary_msg(&nonce);
+            let cfg = crate::config::Config {
+                refuse_deleted_device_ids: true,
+                ..crate::config::Config::default()
+            };
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did: did.clone(),
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                Some(&cfg),
+            )
+            .await;
+            assert_redirect_error(res, "temporarily_unavailable");
+        }
+
+        // 2. Ordinary Generic sign_in -> ServiceUnavailable.
+        {
+            let (_, sid, nonce) =
+                seed_session_and_client(&db, ClientClass::Generic, None, Some("openid".into()))
+                    .await;
+            let msg = ordinary_msg(&nonce);
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did: did.clone(),
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CustomError::ServiceUnavailable(_))),
+                "ordinary Generic sign_in must fail closed with ServiceUnavailable, got {res:?}"
+            );
+        }
+
+        // 3. Ordinary Resource sign_in -> ServiceUnavailable.
+        {
+            let (_, sid, nonce) = seed_session_and_client(
+                &db,
+                ClientClass::Matrix,
+                Some("https://api.example.org".into()),
+                Some("openid".into()),
+            )
+            .await;
+            let msg = ordinary_msg(&nonce);
+            let res = sign_in(
+                &Url::parse("https://siwx.example.org").unwrap(),
+                &["key".to_string()],
+                &[],
+                cookie_header_for_siwx(
+                    &sid,
+                    &SiwxCookie {
+                        did: did.clone(),
+                        signature: ed_sign_hex(&key, &msg),
+                        message: msg,
+                    },
+                ),
+                &db,
+                Some(&synapse),
+                Some(SERVER_NAME),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CustomError::ServiceUnavailable(_))),
+                "ordinary Resource sign_in must fail closed with ServiceUnavailable, got {res:?}"
+            );
+        }
+
+        // 4. Ordinary device_code token grant -> ServiceUnavailable (and claim released).
+        let device_code = format!("dvc_grokf1-{}", Uuid::new_v4().simple());
+        {
+            let (client_id, _, _) =
+                seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into()))
+                    .await;
+            db.set_device_code(
+                &device_code,
+                &DeviceCodeEntry {
+                    user_code_digest: siwx_oidc::db::tokens::digest(&format!(
+                        "GF1-{}",
+                        Uuid::new_v4().simple()
+                    )),
+                    legacy_user_code: None,
+                    client_id: client_id.clone(),
+                    scope: "openid urn:matrix:client:api:*".to_string(),
+                    status: DeviceCodeStatus::Approved,
+                    did: Some(did.clone()),
+                    device_id: None,
+                    last_poll: None,
+                    created_at: Utc::now().timestamp(),
+                    auth_ms: Some(Utc::now().timestamp_millis()),
+                    expected_mxid: None,
+                },
+                DEVICE_CODE_LIFETIME,
+            )
+            .await
+            .unwrap();
+            let cfg = crate::config::Config {
+                mas_shared_secret: Some("mas-secret".to_string()),
+                matrix_server_name: Some(SERVER_NAME.to_string()),
+                ..crate::config::Config::default()
+            };
+            let res = token(
+                TokenForm {
+                    code: None,
+                    client_id: Some(client_id),
+                    client_secret: None,
+                    grant_type: CoreGrantType::DeviceCode,
+                    code_verifier: None,
+                    refresh_token: None,
+                    device_code: Some(device_code.clone()),
+                    resource: None,
+                },
+                ClientCredentials::default(),
+                &EcdsaSigningKey::generate(),
+                &cfg,
+                &db,
+                Some(&synapse),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CustomError::ServiceUnavailable(_))),
+                "device_code token must fail closed with ServiceUnavailable, got {res:?}"
+            );
+            // Device code claim must have been released so a later poll can redeem it once the lock drops.
+            assert!(
+                db.try_claim_device_code(&device_code).await.unwrap(),
+                "device_code claim must be released after member guard contention"
+            );
+            db.release_device_code_claim(&device_code).await.unwrap();
+            let (device_ref, entry) = db
+                .get_device_code(&device_code)
+                .await
+                .unwrap()
+                .expect("device_code must still exist");
+            assert_eq!(entry.status, DeviceCodeStatus::Approved);
+            db.delete_device_code(&device_ref).await.unwrap();
+        }
+
+        server.abort();
+
+        let log = mock.log();
+        assert!(
+            !log.iter().any(|(op, _)| op == "POST provision_user"
+                || op.starts_with("PUT admin/users/")
+                || op == "POST upsert_device"),
+            "refused ordinary paths must perform zero Synapse provisioning writes: {log:?}"
+        );
+        assert!(
+            db.is_link_guest_acct_checked(&lp).await.unwrap(),
+            "refused ordinary paths must not clear active link-guest acct_checked"
+        );
+        assert!(
+            !db.acquire_link_guest_prov_lock(&lp, "probe").await.unwrap(),
+            "active link-guest prov_lock must remain held"
+        );
+
+        db.release_link_guest_prov_lock(&lp, "link-guest-holder")
+            .await
+            .unwrap();
+        db.clear_link_guest_acct_checked(&lp).await.unwrap();
+    }
+
+    /// Grok F1: while `link_guest:member_inflight:{lp}` is held by an ordinary member
+    /// provisioning, link-guest `sign_in` fails closed with a `temporarily_unavailable`
+    /// redirect and zero Synapse writes; once the member guard is released, link-guest
+    /// can acquire the lock again.
+    #[tokio::test]
+    async fn grok_f1_link_guest_refused_while_member_provision_guard_held() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (mock, synapse, server) = spawn_mock_synapse(&db).await;
+        let key = ed_key();
+        let did = ed_did(&key);
+        let lp = siwx_oidc::mxid::localpart_for(&did);
+
+        assert!(db.begin_member_provision_guard(&lp).await.unwrap());
+        let ttl = db
+            .ttl_for_test(&siwx_oidc::db::guest_records::link_guest_member_inflight_key(&lp))
+            .await;
+        assert!(ttl > 0 && ttl <= 30, "unexpected member_inflight ttl {ttl}");
+
+        let (_, sid, nonce) =
+            seed_session_and_client(&db, ClientClass::Matrix, None, Some("openid".into())).await;
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = guest_caip122_message(
+            DOMAIN,
+            did.strip_prefix("did:key:").unwrap(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            REDIRECT,
+            &nonce,
+            Some(&exp),
+        );
+        let res = sign_in(
+            &Url::parse("https://siwx.example.org").unwrap(),
+            &["key".to_string()],
+            &[],
+            cookie_header_for_siwx(
+                &sid,
+                &SiwxCookie {
+                    did,
+                    signature: ed_sign_hex(&key, &msg),
+                    message: msg,
+                },
+            ),
+            &db,
+            Some(&synapse),
+            Some(SERVER_NAME),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert_redirect_error(res, "temporarily_unavailable");
+        let log = mock.log();
+        assert!(
+            !log.iter().any(|(op, _)| op.starts_with("GET admin/users/")
+                || op == "POST provision_user"
+                || op.starts_with("PUT admin/users/")
+                || op == "POST upsert_device"),
+            "link-guest blocked by member guard must perform zero Synapse admin reads or writes: {log:?}"
+        );
+
+        db.end_member_provision_guard(&lp).await.unwrap();
+        assert!(
+            db.acquire_link_guest_prov_lock(&lp, "after-member")
+                .await
+                .unwrap(),
+            "link-guest must be able to acquire prov_lock once member guard ends"
+        );
+        db.release_link_guest_prov_lock(&lp, "after-member")
+            .await
+            .unwrap();
+    }
+
+    /// Grok F1: two overlapping ordinary member provisioning guards share the reader
+    /// refcount without blocking each other; link-guest stays blocked until BOTH finish.
+    #[tokio::test]
+    async fn grok_f1_concurrent_ordinary_member_guards_do_not_block_each_other() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let lp = format!("lgmrd{}", &Uuid::new_v4().simple().to_string()[..11]);
+
+        // Seed a lingering acct_checked marker to verify begin_member_provision_guard clears it atomically.
+        db.mark_link_guest_acct_checked(&lp).await.unwrap();
+        assert!(db.is_link_guest_acct_checked(&lp).await.unwrap());
+
+        // Two overlapping member guards BOTH succeed.
+        assert!(db.begin_member_provision_guard(&lp).await.unwrap());
+        assert!(
+            !db.is_link_guest_acct_checked(&lp).await.unwrap(),
+            "begin_member_provision_guard must atomically clear acct_checked"
+        );
+        assert!(
+            db.begin_member_provision_guard(&lp).await.unwrap(),
+            "second concurrent member guard must not block on the first"
+        );
+
+        // Link-guest lock is blocked while both guards are held.
+        assert!(!db.acquire_link_guest_prov_lock(&lp, "lg-1").await.unwrap());
+
+        // First member guard ends -> refcount drops from 2 to 1; link-guest MUST stay blocked.
+        db.end_member_provision_guard(&lp).await.unwrap();
+        assert!(
+            !db.acquire_link_guest_prov_lock(&lp, "lg-2").await.unwrap(),
+            "link-guest must stay blocked while one member guard is still held"
+        );
+
+        // Second member guard ends -> refcount drops to 0 and key is deleted; link-guest succeeds.
+        db.end_member_provision_guard(&lp).await.unwrap();
+        assert_eq!(
+            db.ttl_for_test(&siwx_oidc::db::guest_records::link_guest_member_inflight_key(&lp))
+                .await,
+            -2,
+            "member_inflight key must be deleted when refcount hits 0"
+        );
+        assert!(
+            db.acquire_link_guest_prov_lock(&lp, "lg-3").await.unwrap(),
+            "link-guest must acquire prov_lock once all member guards have ended"
+        );
+        db.release_link_guest_prov_lock(&lp, "lg-3").await.unwrap();
+
+        // Defensive: an extra end_member_provision_guard on an absent/expired key never leaves a negative key.
+        db.end_member_provision_guard(&lp).await.unwrap();
+        assert_eq!(
+            db.ttl_for_test(&siwx_oidc::db::guest_records::link_guest_member_inflight_key(&lp))
+                .await,
+            -2,
+            "extra end_member_provision_guard must not leave a negative refcount key"
+        );
+        assert!(db.acquire_link_guest_prov_lock(&lp, "lg-4").await.unwrap());
+        db.release_link_guest_prov_lock(&lp, "lg-4").await.unwrap();
     }
 }
