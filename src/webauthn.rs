@@ -1088,6 +1088,7 @@ pub fn unified_registration_options(
 
 /// The pre-dispatch signature: verify against ONE relying party, whatever the
 /// assertion names. Account and device flows stay on the legacy ceremony.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn verify_credential_legacy(
     redis: &RedisClient,
     session_id: &str,

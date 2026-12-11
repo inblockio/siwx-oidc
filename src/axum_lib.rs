@@ -61,8 +61,6 @@ struct AppState {
     config: config::Config,
     redis_client: RedisClient,
     webauthn: Arc<Webauthn>,
-    rp_id: String,
-    rp_origin: String,
     rp_dispatch: Arc<wa::RpDispatch>,
     synapse_client: Option<Arc<SynapseClient>>,
 }
@@ -682,10 +680,11 @@ async fn device_page_handler(
     State(state): State<AppState>,
     Query(query): Query<device_auth::DevicePageQuery>,
 ) -> axum::response::Html<String> {
-    device_auth::device_page(
+    device_auth::device_page_with_rp(
         query,
         state.config.base_url.as_str(),
         &legal_footer(&state.config),
+        state.rp_dispatch.unified.is_some(),
     )
 }
 
@@ -694,11 +693,12 @@ async fn device_verify_handler(
     Query(query): Query<device_auth::DevicePageQuery>,
 ) -> Result<Json<device_auth::DeviceVerifyResponse>, CustomError> {
     let code = query.user_code.as_deref().unwrap_or("");
-    let resp = device_auth::device_lookup(
+    let resp = device_auth::device_lookup_with_rp(
         &state.redis_client,
         state.synapse_client.as_deref(),
         state.config.matrix_server_name.as_deref(),
         code,
+        state.rp_dispatch.unified.is_some(),
     )
     .await?;
     Ok(Json(resp))
@@ -796,16 +796,20 @@ async fn device_passkey_start_handler(
         .get("user_code")
         .and_then(|v| v.as_str())
         .ok_or_else(|| CustomError::BadRequest("Missing user_code".to_string()))?;
+    let legacy = payload
+        .get("legacy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let force_all = payload_force_all(&payload);
     let entry = device_auth::device_verify(&state.redis_client, user_code).await?;
     let session_id = format!("device_passkey_{}", user_code);
     // Identity-scope the picker to the APPROVER's own passkeys when their opaque
     // `siwx_user` login cookie is present (Path=/ reaches this endpoint via the
     // same-origin fetch from the served /device page — no client change needed). The
-    // offer is never the security check: `verify_credential` + `reject_if_new_identity`
+    // offer is never the security check: `verify_credential_step` + `reject_if_new_identity`
     // still run under the PROVEN DID. Degrade open: absent/forged/expired cookie, or
     // the `{"all":true}` escape hatch -> None -> usernameless, never an error.
-    let mut scope_did =
-        user_session_scope_did(&state.redis_client, &cookies, payload_force_all(&payload)).await;
+    let mut scope_did = user_session_scope_did(&state.redis_client, &cookies, force_all).await;
     let mut detected_mxid = detected_mxid_for(
         state.synapse_client.as_deref(),
         state.config.matrix_server_name.as_deref(),
@@ -828,34 +832,43 @@ async fn device_passkey_start_handler(
         &state.redis_client,
         &session_id,
         scope_did.as_deref(),
-        true,
+        legacy,
     )
     .await?;
     Ok(Json(AuthenticateStartResponse {
         challenge: rcr,
         detected_mxid,
-        linked_passkey_login: false,
+        linked_passkey_login: state.rp_dispatch.unified.is_some(),
+        session_id: Some(session_id),
     }))
 }
 
 async fn device_passkey_finish_handler(
     State(state): State<AppState>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
+    request_headers: axum::http::HeaderMap,
     Json(payload): Json<serde_json::Value>,
-) -> Result<Json<device_auth::DeviceApproveResponse>, CustomError> {
+) -> Result<axum::response::Response, CustomError> {
     let user_code = payload
         .get("user_code")
         .and_then(|v| v.as_str())
         .ok_or_else(|| CustomError::BadRequest("Missing user_code".to_string()))?
         .to_string();
+    let expected_session_id = format!("device_passkey_{}", user_code);
+    if let Some(provided) = payload.get("session_id").and_then(|v| v.as_str()) {
+        if provided != expected_session_id {
+            return Err(CustomError::BadRequest("Invalid session_id".to_string()));
+        }
+    }
     let auth_response: PublicKeyCredential = serde_json::from_value(payload.clone())
         .map_err(|e| CustomError::BadRequest(format!("Invalid credential: {}", e)))?;
-    let session_id = format!("device_passkey_{}", user_code);
-    let resp = wa::verify_credential_legacy(
+    let hints = request_did_hints(&state, &cookies, &request_headers).await;
+    let step = wa::verify_credential_step(
         &state.redis_client,
-        &session_id,
-        &state.rp_id,
-        &state.rp_origin,
+        &expected_session_id,
+        &state.rp_dispatch,
         &auth_response,
+        &hints,
     )
     .await
     // Route the stale-passkey case to the structured 401 discriminator; keep every
@@ -864,6 +877,18 @@ async fn device_passkey_finish_handler(
         wa::VerifyError::UnknownCredential(id) => CustomError::UnknownCredential(id),
         wa::VerifyError::Other(inner) => CustomError::BadRequest(inner.to_string()),
     })?;
+    let hint_cookie = wa::login_hint_cookie(&state.rp_dispatch, &step);
+    let resp = match step {
+        wa::LoginStep::NeedSecondAssertion(options) => {
+            return Ok(Json(serde_json::json!({
+                "ok": false,
+                "need_second_assertion": true,
+                "options": options,
+            }))
+            .into_response());
+        }
+        wa::LoginStep::Done { resp, .. } => resp,
+    };
     let synapse = state.synapse_client.as_deref();
     let server_name = state.config.matrix_server_name.as_deref();
     let result = device_auth::device_approve_passkey(
@@ -874,7 +899,13 @@ async fn device_passkey_finish_handler(
         server_name,
     )
     .await?;
-    Ok(Json(result))
+    let mut response = Json(result).into_response();
+    if let Some(cookie) = hint_cookie.and_then(|c| axum::http::HeaderValue::from_str(&c).ok()) {
+        response
+            .headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie);
+    }
+    Ok(response)
 }
 
 // -- WebAuthn route handlers -----------------------------------------------
@@ -994,10 +1025,13 @@ struct AuthenticateStartResponse {
     challenge: RequestChallengeResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     detected_mxid: Option<String>,
-    /// True in a two-RP deployment: the login page then offers "sign in with a
-    /// linked passkey" (the legacy RP, where wallet-linked passkeys live).
+    /// True in a two-RP deployment: the login, account, and device pages then offer
+    /// "Sign in with a passkey linked to a wallet" (the legacy RP).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     linked_passkey_login: bool,
+    /// Ceremony session identifier (returned by `/device/passkey/start` for 2-tap parity).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
 }
 
 async fn webauthn_authenticate_start(
@@ -1059,6 +1093,7 @@ async fn webauthn_authenticate_start(
         challenge,
         detected_mxid,
         linked_passkey_login: state.rp_dispatch.unified.is_some(),
+        session_id: None,
     }))
 }
 
@@ -2057,8 +2092,6 @@ pub async fn main() {
         config: config.clone(),
         redis_client,
         webauthn: Arc::new(wa_config.webauthn),
-        rp_id: wa_config.rp_id,
-        rp_origin: wa_config.rp_origin,
         rp_dispatch: Arc::new(rp_dispatch),
         synapse_client,
     };
@@ -2500,6 +2533,7 @@ mod unknown_credential_response_tests {
             challenge: rcr.clone(),
             detected_mxid: Some("@did-key-zdn:matrix.example.com".to_string()),
             linked_passkey_login: true,
+            session_id: None,
         })
         .unwrap();
         assert_eq!(scoped["publicKey"]["challenge"], "AAECAwQFBgcICQ");
@@ -2513,6 +2547,7 @@ mod unknown_credential_response_tests {
             challenge: rcr,
             detected_mxid: None,
             linked_passkey_login: false,
+            session_id: None,
         })
         .unwrap();
         assert_eq!(unscoped["publicKey"]["challenge"], "AAECAwQFBgcICQ");
@@ -3320,8 +3355,6 @@ mod token_store_fault_tests {
             },
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
-            rp_id: wa_config.rp_id,
-            rp_origin: wa_config.rp_origin,
             rp_dispatch: Arc::new(rp_dispatch),
             synapse_client: None,
         }
@@ -3425,8 +3458,6 @@ mod signer_fault_tests {
             config,
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
-            rp_id: wa_config.rp_id,
-            rp_origin: wa_config.rp_origin,
             rp_dispatch: Arc::new(rp_dispatch),
             synapse_client: None,
         }
@@ -3630,8 +3661,6 @@ mod headless_client_interop_tests {
             },
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
-            rp_id: wa_config.rp_id,
-            rp_origin: wa_config.rp_origin,
             rp_dispatch: Arc::new(rp_dispatch),
             synapse_client: None,
         }
@@ -3750,6 +3779,7 @@ mod account_passkey_two_rp_tests {
             retired_verification_keys: Arc::new(Vec::new()),
             config: config::Config {
                 base_url: base,
+                mas_shared_secret: Some("mas-secret".into()),
                 rp_id: Some(UNIFIED_RP.to_string()),
                 rp_origin: Some(TWO_RP_BASE.to_string()),
                 legacy_rp_id: Some(LEGACY_RP.to_string()),
@@ -3760,8 +3790,6 @@ mod account_passkey_two_rp_tests {
             },
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
-            rp_id: wa_config.rp_id,
-            rp_origin: wa_config.rp_origin,
             rp_dispatch: Arc::new(rp_dispatch),
             synapse_client: synapse,
         }
@@ -3788,8 +3816,6 @@ mod account_passkey_two_rp_tests {
             },
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
-            rp_id: wa_config.rp_id,
-            rp_origin: wa_config.rp_origin,
             rp_dispatch: Arc::new(rp_dispatch),
             synapse_client: None,
         }
@@ -4278,5 +4304,346 @@ mod account_passkey_two_rp_tests {
 
         redis.del_raw(&guest_key).await.ok();
         handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod device_passkey_two_rp_tests {
+    //! Two-RP `/device/passkey/{start,finish}` tests (M2, REQ-SD-003, Grok D1).
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use openidconnect::RedirectUrl;
+
+    const TWO_RP_BASE: &str = "https://dev.siwx.inblock.io";
+    const UNIFIED_RP: &str = "inblock.io";
+    const LEGACY_RP: &str = "dev.siwx.inblock.io";
+
+    fn two_rp_state(redis: RedisClient) -> AppState {
+        let base = url::Url::parse(TWO_RP_BASE).unwrap();
+        let (wa_config, rp_dispatch) =
+            wa::build_rp_dispatch(&base, Some(UNIFIED_RP), Some(TWO_RP_BASE), Some(LEGACY_RP))
+                .expect("build two-RP dispatch");
+        AppState {
+            signing_key: Arc::new(EcdsaSigningKey::generate()),
+            retired_verification_keys: Arc::new(Vec::new()),
+            config: config::Config {
+                base_url: base,
+                mas_shared_secret: Some("mas-secret".into()),
+                rp_id: Some(UNIFIED_RP.to_string()),
+                rp_origin: Some(TWO_RP_BASE.to_string()),
+                legacy_rp_id: Some(LEGACY_RP.to_string()),
+                matrix_server_name: Some("matrix.inblock.io".to_string()),
+                ens_api_url: None,
+                eth_provider: None,
+                ..config::Config::default()
+            },
+            redis_client: redis,
+            webauthn: Arc::new(wa_config.webauthn),
+            rp_dispatch: Arc::new(rp_dispatch),
+            synapse_client: None,
+        }
+    }
+
+    async fn serve_device_passkey(state: AppState) -> String {
+        let app = Router::new()
+            .route("/device/passkey/start", post(device_passkey_start_handler))
+            .route(
+                "/device/passkey/finish",
+                post(device_passkey_finish_handler),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    async fn issue_code(redis: &RedisClient, cfg: &config::Config) -> String {
+        let client_id = format!("dev-2rp-{}", uuid::Uuid::new_v4().simple());
+        redis
+            .set_client(
+                client_id.clone(),
+                ClientEntry::new(
+                    "secret",
+                    SiwxClientMetadata::new(
+                        vec![RedirectUrl::new("https://example.com".into()).unwrap()],
+                        LogoutClientMetadata::default(),
+                    ),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        device_auth::device_authorization(
+            cfg,
+            redis,
+            device_auth::DeviceAuthRequest {
+                client_id,
+                scope: None,
+                login_hint: None,
+            },
+        )
+        .await
+        .unwrap()
+        .user_code
+    }
+
+    fn pkc_json(a: &aqua_auth::AssertionJson) -> serde_json::Value {
+        serde_json::json!({
+            "id": a.id,
+            "rawId": a.raw_id,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": a.response.authenticator_data,
+                "clientDataJSON": a.response.client_data_json,
+                "signature": a.response.signature,
+                "userHandle": a.response.user_handle,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn device_passkey_two_rp_one_tap_with_hint_and_two_tap_without_hint() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let state = two_rp_state(redis.clone());
+        let cfg = state.config.clone();
+        let base = serve_device_passkey(state).await;
+        let client = reqwest::Client::new();
+
+        // 1-tap with aqua_did_hint cookie
+        let code1 = issue_code(&redis, &cfg).await;
+        let start1: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start1["publicKey"]["rpId"], UNIFIED_RP);
+        assert_eq!(start1["linked_passkey_login"], true);
+        assert_eq!(
+            start1["session_id"].as_str(),
+            Some(format!("device_passkey_{code1}").as_str())
+        );
+        let ch1 = URL_SAFE_NO_PAD
+            .decode(start1["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk1 = aqua_auth::SoftPasskey::new_seeded(301, UNIFIED_RP);
+        let mut body1 = pkc_json(&pk1.assert(&aqua_auth::AssertOpts::new(&ch1, TWO_RP_BASE)));
+        body1["user_code"] = serde_json::json!(code1);
+        body1["session_id"] = start1["session_id"].clone();
+
+        let fin1 = client
+            .post(format!("{base}/device/passkey/finish"))
+            .header(header::COOKIE, format!("aqua_did_hint={}", pk1.did()))
+            .json(&body1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin1.status(), StatusCode::OK);
+        let cookies1: Vec<String> = fin1
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(cookies1.iter().any(|c| c.starts_with("aqua_did_hint=")));
+        let json1: serde_json::Value = fin1.json().await.unwrap();
+        assert_eq!(json1["status"], "approved");
+
+        // 2-tap without hint: tap 1 returns NeedSecondAssertion with ZERO approval + ZERO cookies
+        let code2 = issue_code(&redis, &cfg).await;
+        let start2: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code2 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch2 = URL_SAFE_NO_PAD
+            .decode(start2["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk2 = aqua_auth::SoftPasskey::new_seeded(302, UNIFIED_RP);
+        let mut tap1 = pkc_json(&pk2.assert(&aqua_auth::AssertOpts::new(&ch2, TWO_RP_BASE)));
+        tap1["user_code"] = serde_json::json!(code2);
+        tap1["session_id"] = start2["session_id"].clone();
+
+        let resp_tap1 = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&tap1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_tap1.status(), StatusCode::OK);
+        let tap1_cookies: Vec<String> = resp_tap1
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            tap1_cookies.is_empty(),
+            "NeedSecondAssertion must set zero cookies"
+        );
+        let tap1_json: serde_json::Value = resp_tap1.json().await.unwrap();
+        assert_eq!(tap1_json["ok"], false);
+        assert_eq!(tap1_json["need_second_assertion"], true);
+        let (_, entry_after_tap1) = redis
+            .get_device_code_by_user_code(&code2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry_after_tap1.status,
+            DeviceCodeStatus::Pending,
+            "tap 1 NeedSecondAssertion must not approve the device"
+        );
+
+        // Tap 2 with same user_code + session_id completes approval & sets aqua_did_hint
+        let ch2_2 = URL_SAFE_NO_PAD
+            .decode(
+                tap1_json["options"]["publicKey"]["challenge"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut tap2 = pkc_json(&pk2.assert(&aqua_auth::AssertOpts::new(&ch2_2, TWO_RP_BASE)));
+        tap2["user_code"] = serde_json::json!(code2);
+        tap2["session_id"] = start2["session_id"].clone();
+
+        let resp_tap2 = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&tap2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_tap2.status(), StatusCode::OK);
+        let tap2_cookies: Vec<String> = resp_tap2
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(tap2_cookies.iter().any(|c| c.starts_with("aqua_did_hint=")));
+        let tap2_json: serde_json::Value = resp_tap2.json().await.unwrap();
+        assert_eq!(tap2_json["status"], "approved");
+        let (_, entry_after_tap2) = redis
+            .get_device_code_by_user_code(&code2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry_after_tap2.status, DeviceCodeStatus::Approved);
+        assert_eq!(entry_after_tap2.did.as_deref(), Some(pk2.did().as_str()));
+    }
+
+    #[tokio::test]
+    async fn device_passkey_legacy_fallback_and_guest_refusal() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let state = two_rp_state(redis.clone());
+        let cfg = state.config.clone();
+        let base = serve_device_passkey(state).await;
+        let client = reqwest::Client::new();
+
+        // Seed legacy passkey
+        let pk_legacy = aqua_auth::SoftPasskey::new_seeded(303, LEGACY_RP);
+        let cred_b64 = URL_SAFE_NO_PAD.encode(&pk_legacy.credential_id);
+        let spki = pk_legacy.spki_der();
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/passkey_webauthn_rs_0_6_0_dev.json"
+        ))
+        .unwrap();
+        fixture["cred"]["cred_id"] = serde_json::json!(cred_b64);
+        fixture["cred"]["cred"]["key"]["EC_EC2"]["x"] =
+            serde_json::json!(URL_SAFE_NO_PAD.encode(&spki[27..59]));
+        fixture["cred"]["cred"]["key"]["EC_EC2"]["y"] =
+            serde_json::json!(URL_SAFE_NO_PAD.encode(&spki[59..91]));
+        redis
+            .set_raw(
+                &format!("webauthn:credential/{cred_b64}"),
+                &fixture.to_string(),
+            )
+            .await
+            .unwrap();
+
+        let code = issue_code(&redis, &cfg).await;
+        let start: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code, "legacy": true, "all": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start["publicKey"]["rpId"], LEGACY_RP);
+        assert!(start.get("detected_mxid").is_none());
+
+        let ch = URL_SAFE_NO_PAD
+            .decode(start["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut body = pkc_json(&pk_legacy.assert(&aqua_auth::AssertOpts::new(&ch, TWO_RP_BASE)));
+        body["user_code"] = serde_json::json!(code);
+        let fin = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin.status(), StatusCode::OK);
+        let cookies: Vec<String> = fin
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(!cookies.iter().any(|c| c.starts_with("aqua_did_hint=")));
+        let fin_json: serde_json::Value = fin.json().await.unwrap();
+        assert_eq!(fin_json["status"], "approved");
+
+        // Guest DID refused on unified device approval
+        let pk_guest = aqua_auth::SoftPasskey::new_seeded(304, UNIFIED_RP);
+        let lp_guest = siwx_oidc::mxid::localpart_for(&pk_guest.did());
+        let guest_key = siwx_oidc::db::guest_invites::guest_account_key(&lp_guest);
+        redis.sadd_raw_for_test(&guest_key, "x").await;
+        let code_g = issue_code(&redis, &cfg).await;
+        let start_g: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code_g }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch_g = URL_SAFE_NO_PAD
+            .decode(start_g["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut body_g =
+            pkc_json(&pk_guest.assert(&aqua_auth::AssertOpts::new(&ch_g, TWO_RP_BASE)));
+        body_g["user_code"] = serde_json::json!(code_g);
+        let fin_g = client
+            .post(format!("{base}/device/passkey/finish"))
+            .header(header::COOKIE, format!("aqua_did_hint={}", pk_guest.did()))
+            .json(&body_g)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin_g.status(), StatusCode::FORBIDDEN);
+
+        redis.del_raw(&guest_key).await.ok();
+        redis
+            .del_raw(&format!("webauthn:credential/{cred_b64}"))
+            .await
+            .ok();
     }
 }
