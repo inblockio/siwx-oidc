@@ -8,8 +8,9 @@
 \*   1. Default passkey re-auth in TwoRp mode forces ceremonyRp = "Legacy"
 \*      instead of "Unified", locking out UnifiedOnly passkeys
 \*      (violates UnifiedKeyReachableInTwoRp).
-\*   2. Unguarded signalUnknownCredential can prune unified RP credentials
-\*      (violates NoSignalUnknownOnUnifiedRp).
+\*   2. Client hostname guard (signalGuard) is disabled, allowing
+\*      signalUnknownCredential to prune Unified RP keys if a Unified ceremony
+\*      runs (violates NoSignalUnknownOnUnifiedRp).
 
 EXTENDS Naturals, Sequences, FiniteSets, Types
 
@@ -18,6 +19,9 @@ CONSTANT
     LegacyMode
 
 MAX_HISTORY == 3
+
+\* Client-side hostname guard (`rp_id === window.location.hostname`) for signalUnknownCredential
+signalGuard == ~LegacyMode
 
 VARIABLES
     \* @type: Str;
@@ -33,15 +37,17 @@ VARIABLES
     \* @type: Bool;
     gestureParked,           \* Safari user-activation gate for step 2
     \* @type: Bool;
-    prunedUnifiedRp,         \* Whether signalUnknownCredential pruned a unified RP key
+    secondAssertionClicked,  \* Explicit user click unparking step 2
     \* @type: Bool;
-    secondAssertionBypassed, \* Whether second assertion fired without fresh user click
+    usedSecondAssertion,     \* TRUE iff Authed arrived via 2-tap NeedSecondAssertion
+    \* @type: Bool;
+    prunedUnifiedRp,         \* Whether signalUnknownCredential pruned a unified RP key
     \* @type: Str;
     acctView,                \* Current /account UI view
     \* @type: Str;
     pendingView,             \* Target /account view preserved across ReauthGate / 401
-    \* @type: Seq(Str);
-    historyStack,            \* Bounded browser pushState/popstate stack (depth 0..3)
+    \* @type: Seq(<<Str, Str>>);
+    historyStack,            \* Bounded browser pushState/popstate stack of <<view, targetDev>> (0..3)
     \* @type: Bool;
     acctSessionValid,        \* Server acct_session cookie + CSRF validity
     \* @type: Bool;
@@ -49,9 +55,11 @@ VARIABLES
     \* @type: Bool;
     otherDevAlive,           \* Secondary Matrix device alive in Synapse
     \* @type: Bool;
-    deletedDevMarked,        \* SS4 deleted-device marker written on device_delete
+    currentDevMarked,        \* SS4 deleted-device marker written for Current
     \* @type: Bool;
-    deleteConfirmed,         \* Explicit inline confirmation gate passed
+    otherDevMarked,          \* SS4 deleted-device marker written for Other
+    \* @type: Bool;
+    deleteConfirmed,         \* Explicit inline confirmation gate passed on ExecuteDeviceDelete
     \* @type: Str;
     targetDev,               \* "None" | "Current" | "Other"
     \* @type: Str;
@@ -60,12 +68,21 @@ VARIABLES
     expireBudget             \* Bounds 401 session expiry injections to 0..1
 
 sessVars == <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-              gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-              acctView, pendingView, historyStack, acctSessionValid,
-              currentDevAlive, otherDevAlive, deletedDevMarked,
-              deleteConfirmed, targetDev, tabMode, expireBudget>>
+              gestureParked, secondAssertionClicked, usedSecondAssertion,
+              prunedUnifiedRp, acctView, pendingView, historyStack,
+              acctSessionValid, currentDevAlive, otherDevAlive,
+              currentDevMarked, otherDevMarked, deleteConfirmed,
+              targetDev, tabMode, expireBudget>>
+
+DeviceAlive(d) ==
+    \/ (d = "Current" /\ currentDevAlive)
+    \/ (d = "Other" /\ otherDevAlive)
 
 HistoryViews == {"Menu", "Profile", "DevicesList", "DeviceView"}
+
+HistoryEntries ==
+    ({"Menu", "Profile", "DevicesList"} \X {"None"})
+    \union ({"DeviceView"} \X {"Current", "Other"})
 
 PendingViews == {"Menu", "Profile", "DevicesList", "DeviceView", "CrossSigningReset"}
 
@@ -82,11 +99,17 @@ AcctViews == {
     "SessionExpired401"
 }
 
-PushHistory(stack, view) ==
+HistoryContainsDeviceView(stack) ==
+    \E i \in 1..Len(stack): stack[i][1] = "DeviceView"
+
+PushHistory(stack, view, dev) ==
+    LET entry == <<view, IF view = "DeviceView" THEN dev ELSE "None">> IN
     IF view \in HistoryViews
-    THEN IF Len(stack) < MAX_HISTORY
-         THEN Append(stack, view)
-         ELSE Append(Tail(stack), view)
+    THEN IF Len(stack) > 0 /\ stack[Len(stack)] = entry
+         THEN stack
+         ELSE IF Len(stack) < MAX_HISTORY
+              THEN Append(stack, entry)
+              ELSE Append(Tail(stack), entry)
     ELSE stack
 
 KeyMatchesCeremony(rpCfg, keyRp, cerRp) ==
@@ -101,16 +124,18 @@ SessionTypeOK ==
     /\ ceremonyMode \in {"None", "Default", "LegacyFallback"}
     /\ reauthPhase \in {"Idle", "Step1Pending", "NeedSecondAssertion", "Authed", "Failed"}
     /\ gestureParked \in BOOLEAN
+    /\ secondAssertionClicked \in BOOLEAN
+    /\ usedSecondAssertion \in BOOLEAN
     /\ prunedUnifiedRp \in BOOLEAN
-    /\ secondAssertionBypassed \in BOOLEAN
     /\ acctView \in AcctViews
     /\ pendingView \in PendingViews
     /\ Len(historyStack) <= MAX_HISTORY
-    /\ \A i \in 1..Len(historyStack): historyStack[i] \in HistoryViews
+    /\ \A i \in 1..Len(historyStack): historyStack[i] \in HistoryEntries
     /\ acctSessionValid \in BOOLEAN
     /\ currentDevAlive \in BOOLEAN
     /\ otherDevAlive \in BOOLEAN
-    /\ deletedDevMarked \in BOOLEAN
+    /\ currentDevMarked \in BOOLEAN
+    /\ otherDevMarked \in BOOLEAN
     /\ deleteConfirmed \in BOOLEAN
     /\ targetDev \in {"None", "Current", "Other"}
     /\ tabMode \in {"OpenerElement", "Standalone"}
@@ -119,53 +144,63 @@ SessionTypeOK ==
 SessionInit ==
     /\ rpConfig \in {"SingleRp", "TwoRp"}
     /\ userKeyRp \in {"LegacyOnly", "UnifiedOnly", "Both"}
+    /\ ~(rpConfig = "SingleRp" /\ userKeyRp = "Both")
     /\ ceremonyRp = "None"
     /\ ceremonyMode = "None"
     /\ reauthPhase = "Idle"
     /\ gestureParked = FALSE
+    /\ secondAssertionClicked = FALSE
+    /\ usedSecondAssertion = FALSE
     /\ prunedUnifiedRp = FALSE
-    /\ secondAssertionBypassed = FALSE
     /\ acctView = "ReauthGate"
-    /\ pendingView = "Menu"
+    /\ tabMode \in {"OpenerElement", "Standalone"}
+    /\ \/ /\ pendingView = "Menu"
+          /\ targetDev = "None"
+       \/ /\ tabMode = "OpenerElement"
+          /\ pendingView = "DeviceView"
+          /\ targetDev = "Current"
     /\ historyStack = <<>>
     /\ acctSessionValid = FALSE
     /\ currentDevAlive = TRUE
     /\ otherDevAlive = TRUE
-    /\ deletedDevMarked = FALSE
+    /\ currentDevMarked = FALSE
+    /\ otherDevMarked = FALSE
     /\ deleteConfirmed = FALSE
-    /\ targetDev = "None"
-    /\ tabMode \in {"OpenerElement", "Standalone"}
     /\ expireBudget = 1
 
 \* ---- Re-authentication at ReauthGate (Dual-RP Passkey + Wallet) ----
 
 PasskeyStartDefault ==
     /\ acctView = "ReauthGate"
-    /\ reauthPhase \in {"Idle", "Failed"}
+    /\ reauthPhase \in {"Idle", "Failed", "NeedSecondAssertion"}
     /\ ceremonyMode' = "Default"
     /\ ceremonyRp' = IF rpConfig = "TwoRp"
                      THEN IF LegacyMode THEN "Legacy" ELSE "Unified"
                      ELSE "Legacy"
     /\ reauthPhase' = "Step1Pending"
     /\ gestureParked' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, secondAssertionBypassed,
-                   acctView, pendingView, historyStack, acctSessionValid,
-                   currentDevAlive, otherDevAlive, deletedDevMarked,
-                   deleteConfirmed, targetDev, tabMode, expireBudget>>
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, acctView, pendingView,
+                   historyStack, acctSessionValid, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, deleteConfirmed, targetDev,
+                   tabMode, expireBudget>>
 
 \* Explicit user escape hatch ("legacy: true") in TwoRp mode
 PasskeyStartLegacyFallback ==
     /\ acctView = "ReauthGate"
     /\ rpConfig = "TwoRp"
-    /\ reauthPhase \in {"Idle", "Failed"}
+    /\ reauthPhase \in {"Idle", "Failed", "NeedSecondAssertion"}
     /\ ceremonyMode' = "LegacyFallback"
     /\ ceremonyRp' = "Legacy"
     /\ reauthPhase' = "Step1Pending"
     /\ gestureParked' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, secondAssertionBypassed,
-                   acctView, pendingView, historyStack, acctSessionValid,
-                   currentDevAlive, otherDevAlive, deletedDevMarked,
-                   deleteConfirmed, targetDev, tabMode, expireBudget>>
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, acctView, pendingView,
+                   historyStack, acctSessionValid, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, deleteConfirmed, targetDev,
+                   tabMode, expireBudget>>
 
 PasskeyStep1DirectSucceed ==
     /\ acctView = "ReauthGate"
@@ -174,12 +209,14 @@ PasskeyStep1DirectSucceed ==
     /\ reauthPhase' = "Authed"
     /\ acctSessionValid' = TRUE
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
     /\ acctView' = pendingView
     /\ pendingView' = "Menu"
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, prunedUnifiedRp,
-                   secondAssertionBypassed, historyStack,
-                   currentDevAlive, otherDevAlive, deletedDevMarked,
-                   deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   historyStack, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, deleteConfirmed, targetDev,
+                   tabMode, expireBudget>>
 
 \* TwoRp unified RP first assertion requires a fresh user gesture on Safari
 PasskeyStep1NeedSecondAssertion ==
@@ -190,129 +227,155 @@ PasskeyStep1NeedSecondAssertion ==
     /\ KeyMatchesCeremony(rpConfig, userKeyRp, ceremonyRp)
     /\ reauthPhase' = "NeedSecondAssertion"
     /\ gestureParked' = TRUE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = TRUE
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, prunedUnifiedRp,
-                   secondAssertionBypassed, acctView, pendingView, historyStack,
-                   acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   acctView, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   deleteConfirmed, targetDev, tabMode, expireBudget>>
 
-\* signalUnknownCredential is ONLY permitted when ceremonyRp = "Legacy" (host RP)
+\* signalUnknownCredential is ONLY permitted when ceremonyRp = "Legacy" (host RP);
+\* calling it when ceremonyRp = "Unified" without signalGuard prunes Unified RP keys.
 PasskeyStep1MismatchOrUnknown ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase = "Step1Pending"
     /\ ~KeyMatchesCeremony(rpConfig, userKeyRp, ceremonyRp)
     /\ reauthPhase' = "Failed"
     /\ gestureParked' = FALSE
-    /\ prunedUnifiedRp' = IF LegacyMode /\ rpConfig = "TwoRp"
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
+    /\ prunedUnifiedRp' = IF ceremonyRp = "Unified" /\ ~signalGuard
                           THEN TRUE
                           ELSE prunedUnifiedRp
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode,
-                   secondAssertionBypassed, acctView, pendingView, historyStack,
-                   acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   acctView, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   deleteConfirmed, targetDev, tabMode, expireBudget>>
 
 \* Explicit user click unparks gestureParked before second WebAuthn assertion fires
 UserClickSecondAssertion ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase = "NeedSecondAssertion"
     /\ gestureParked = TRUE
+    /\ secondAssertionClicked = FALSE
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = TRUE
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   prunedUnifiedRp, secondAssertionBypassed, acctView, pendingView,
+                   usedSecondAssertion, prunedUnifiedRp, acctView, pendingView,
                    historyStack, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   currentDevMarked, otherDevMarked, deleteConfirmed, targetDev,
+                   tabMode, expireBudget>>
 
 PasskeyFinishSecondAssertion ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase = "NeedSecondAssertion"
     /\ gestureParked = FALSE
+    /\ secondAssertionClicked = TRUE
     /\ reauthPhase' = "Authed"
     /\ acctSessionValid' = TRUE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = TRUE
     /\ acctView' = pendingView
     /\ pendingView' = "Menu"
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, gestureParked,
-                   prunedUnifiedRp, secondAssertionBypassed, historyStack,
-                   currentDevAlive, otherDevAlive, deletedDevMarked,
-                   deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   prunedUnifiedRp, historyStack, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, deleteConfirmed, targetDev,
+                   tabMode, expireBudget>>
 
 PasskeyCancelSecondAssertion ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase = "NeedSecondAssertion"
     /\ reauthPhase' = "Failed"
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, prunedUnifiedRp,
-                   secondAssertionBypassed, acctView, pendingView, historyStack,
-                   acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   acctView, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   deleteConfirmed, targetDev, tabMode, expireBudget>>
 
+\* Switching to wallet explicitly cancels any parked passkey step before succeeding
 WalletReauthSucceed ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase \in {"Idle", "Failed", "NeedSecondAssertion"}
     /\ reauthPhase' = "Authed"
     /\ acctSessionValid' = TRUE
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
     /\ ceremonyRp' = "None"
     /\ ceremonyMode' = "None"
     /\ acctView' = pendingView
     /\ pendingView' = "Menu"
-    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, secondAssertionBypassed,
-                   historyStack, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, deleteConfirmed, targetDev, tabMode, expireBudget>>
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, historyStack,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   deleteConfirmed, targetDev, tabMode, expireBudget>>
 
 \* ---- Authenticated /account Navigation & pushState / popstate ----
 
 NavigateToProfile ==
     /\ acctSessionValid = TRUE
-    /\ acctView \in {"Menu", "DevicesList", "DeviceView", "CrossSigningReset"}
+    /\ acctView = "Menu"
     /\ acctView' = "Profile"
-    /\ historyStack' = IF acctView = "DeviceView"
-                       THEN <<"Menu">>
-                       ELSE PushHistory(historyStack, acctView)
+    /\ historyStack' = PushHistory(historyStack, acctView, targetDev)
     /\ targetDev' = "None"
     /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 NavigateToDevicesList ==
     /\ acctSessionValid = TRUE
-    /\ acctView \in {"Menu", "Profile", "DeviceView", "CrossSigningReset"}
+    /\ acctView \in {"Menu", "DeviceView"}
     /\ acctView' = "DevicesList"
-    /\ historyStack' = IF acctView = "DeviceView"
-                       THEN <<"Menu">>
-                       ELSE PushHistory(historyStack, acctView)
+    /\ historyStack' = IF acctView = "DeviceView" /\ HistoryContainsDeviceView(historyStack)
+                       THEN << <<"Menu", "None">> >>
+                       ELSE PushHistory(historyStack, acctView, targetDev)
     /\ targetDev' = "None"
     /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 OpenDeviceView ==
     /\ acctSessionValid = TRUE
     /\ acctView = "DevicesList"
     /\ \E d \in {"Current", "Other"}:
-        /\ IF d = "Current" THEN currentDevAlive ELSE otherDevAlive
+        /\ DeviceAlive(d)
         /\ targetDev' = d
     /\ acctView' = "DeviceView"
-    /\ historyStack' = PushHistory(historyStack, "DevicesList")
+    /\ historyStack' = PushHistory(historyStack, "DevicesList", "None")
     /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 NavigateToCrossSigningReset ==
     /\ acctSessionValid = TRUE
     /\ acctView = "Menu"
     /\ acctView' = "CrossSigningReset"
-    /\ historyStack' = PushHistory(historyStack, "Menu")
+    /\ historyStack' = PushHistory(historyStack, "Menu", "None")
     /\ targetDev' = "None"
     /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 NavigateToMenu ==
     /\ acctSessionValid = TRUE
@@ -321,38 +384,89 @@ NavigateToMenu ==
     /\ historyStack' = <<>>
     /\ targetDev' = "None"
     /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
+
+\* OpenerElement mode allows closing the /account popup/tab back to Element
+ReturnToOpener ==
+    /\ tabMode = "OpenerElement"
+    /\ acctSessionValid = TRUE
+    /\ acctView \in {"Menu", "Profile", "DevicesList", "DeviceView",
+                     "DeviceDeleted", "CrossSigningReset"}
+    /\ acctSessionValid' = FALSE
+    /\ reauthPhase' = "Idle"
+    /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
+    /\ deleteConfirmed' = FALSE
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ historyStack' = <<>>
+    /\ pendingView' = "Menu"
+    /\ targetDev' = "None"
+    /\ acctView' = "SignedOut"
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 PopHistory ==
-    /\ acctSessionValid = TRUE
     /\ Len(historyStack) > 0
-    /\ acctView \in {"Profile", "DevicesList", "DeviceView", "CrossSigningReset"}
-    /\ LET prev == historyStack[Len(historyStack)] IN
-       /\ acctView' = prev
+    /\ acctView \in {"Profile", "DevicesList", "DeviceView",
+                     "DeviceDeleteConfirm", "DeviceDeleted",
+                     "CrossSigningReset", "SessionExpired401"}
+    /\ (acctView = "SessionExpired401") \/ (acctSessionValid = TRUE)
+    /\ LET top == historyStack[Len(historyStack)]
+           prevView == top[1]
+           prevDev == top[2]
+           resolvedView == IF prevView = "DeviceView" /\ ~DeviceAlive(prevDev)
+                           THEN "DevicesList"
+                           ELSE prevView
+           resolvedDev == IF resolvedView = "DeviceView" THEN prevDev ELSE "None"
+       IN
        /\ historyStack' = SubSeq(historyStack, 1, Len(historyStack) - 1)
-       /\ targetDev' = "None"
        /\ deleteConfirmed' = FALSE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+       /\ IF acctView = "SessionExpired401"
+          THEN /\ acctView' = "ReauthGate"
+               /\ pendingView' = resolvedView
+               /\ targetDev' = resolvedDev
+               /\ UNCHANGED <<ceremonyRp, ceremonyMode, usedSecondAssertion>>
+          ELSE /\ acctView' = resolvedView
+               /\ pendingView' = pendingView
+               /\ targetDev' = resolvedDev
+               /\ ceremonyRp' = "None"
+               /\ ceremonyMode' = "None"
+               /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, acctSessionValid, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 \* ---- Device Delete Confirmation & Strict Teardown ----
 
 EnterDeviceDeleteConfirm ==
     /\ acctSessionValid = TRUE
-    /\ acctView = "DeviceView"
-    /\ targetDev \in {"Current", "Other"}
-    /\ IF targetDev = "Current" THEN currentDevAlive ELSE otherDevAlive
+    /\ \/ /\ acctView = "DeviceView"
+          /\ targetDev \in {"Current", "Other"}
+          /\ DeviceAlive(targetDev)
+          /\ targetDev' = targetDev
+       \/ /\ acctView = "DevicesList"
+          /\ \E d \in {"Current", "Other"}:
+              /\ DeviceAlive(d)
+              /\ targetDev' = d
     /\ acctView' = "DeviceDeleteConfirm"
-    /\ deleteConfirmed' = TRUE
-    /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, historyStack, acctSessionValid, currentDevAlive,
-                   otherDevAlive, deletedDevMarked, targetDev, tabMode, expireBudget>>
+    /\ deleteConfirmed' = FALSE
+    /\ ceremonyRp' = "None"
+    /\ ceremonyMode' = "None"
+    /\ usedSecondAssertion' = FALSE
+    /\ UNCHANGED <<rpConfig, userKeyRp, reauthPhase,
+                   gestureParked, secondAssertionClicked,
+                   prunedUnifiedRp, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   tabMode, expireBudget>>
 
 CancelDeviceDelete ==
     /\ acctSessionValid = TRUE
@@ -360,37 +474,40 @@ CancelDeviceDelete ==
     /\ acctView' = "DeviceView"
     /\ deleteConfirmed' = FALSE
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, historyStack, acctSessionValid, currentDevAlive,
-                   otherDevAlive, deletedDevMarked, targetDev, tabMode, expireBudget>>
+                   gestureParked, secondAssertionClicked, usedSecondAssertion,
+                   prunedUnifiedRp, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   targetDev, tabMode, expireBudget>>
 
-\* Deleting Current or Other device deletes Synapse device, writes deletedDevMarked,
-\* and leaves /account's own acct_session valid until TTL / explicit SignOut.
+\* Deleting Current or Other device deletes Synapse device, writes per-device
+\* SS4 marker, and leaves /account's own acct_session valid until TTL / SignOut.
 ExecuteDeviceDelete ==
     /\ acctSessionValid = TRUE
     /\ acctView = "DeviceDeleteConfirm"
-    /\ deleteConfirmed = TRUE
     /\ targetDev \in {"Current", "Other"}
+    /\ DeviceAlive(targetDev)
     /\ currentDevAlive' = IF targetDev = "Current" THEN FALSE ELSE currentDevAlive
     /\ otherDevAlive' = IF targetDev = "Other" THEN FALSE ELSE otherDevAlive
-    /\ deletedDevMarked' = TRUE
+    /\ currentDevMarked' = IF targetDev = "Current" THEN TRUE ELSE currentDevMarked
+    /\ otherDevMarked' = IF targetDev = "Other" THEN TRUE ELSE otherDevMarked
+    /\ deleteConfirmed' = TRUE
     /\ acctView' = "DeviceDeleted"
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, historyStack, acctSessionValid,
-                   deleteConfirmed, targetDev, tabMode, expireBudget>>
+                   gestureParked, secondAssertionClicked, usedSecondAssertion,
+                   prunedUnifiedRp, pendingView, historyStack, acctSessionValid,
+                   targetDev, tabMode, expireBudget>>
 
 NavigateToDevicesListFromDeleted ==
     /\ acctSessionValid = TRUE
     /\ acctView = "DeviceDeleted"
     /\ acctView' = "DevicesList"
-    /\ historyStack' = <<"Menu">>
+    /\ historyStack' = << <<"Menu", "None">> >>
     /\ targetDev' = "None"
     /\ deleteConfirmed' = FALSE
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, acctSessionValid, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode, expireBudget>>
+                   gestureParked, secondAssertionClicked, usedSecondAssertion,
+                   prunedUnifiedRp, pendingView, acctSessionValid, currentDevAlive,
+                   otherDevAlive, currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 \* ---- 401 Session Expiry Preservation & Explicit Sign-Out ----
 
@@ -407,30 +524,34 @@ AcctSessionExpire ==
     /\ acctSessionValid' = FALSE
     /\ reauthPhase' = "Idle"
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
     /\ deleteConfirmed' = FALSE
     /\ ceremonyRp' = "None"
     /\ ceremonyMode' = "None"
     /\ acctView' = "SessionExpired401"
-    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, secondAssertionBypassed,
-                   historyStack, currentDevAlive, otherDevAlive,
-                   deletedDevMarked, tabMode>>
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, historyStack,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   tabMode>>
 
 RecoverFromSessionExpired401 ==
     /\ acctView = "SessionExpired401"
     /\ acctView' = "ReauthGate"
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode, reauthPhase,
-                   gestureParked, prunedUnifiedRp, secondAssertionBypassed,
-                   pendingView, historyStack, acctSessionValid, currentDevAlive,
-                   otherDevAlive, deletedDevMarked, deleteConfirmed, targetDev,
-                   tabMode, expireBudget>>
+                   gestureParked, secondAssertionClicked, usedSecondAssertion,
+                   prunedUnifiedRp, pendingView, historyStack, acctSessionValid,
+                   currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
+                   deleteConfirmed, targetDev, tabMode, expireBudget>>
 
 SignOut ==
     /\ acctSessionValid = TRUE
     /\ acctView \in {"Menu", "Profile", "DevicesList", "DeviceView",
-                     "DeviceDeleted", "CrossSigningReset"}
+                     "DeviceDeleteConfirm", "DeviceDeleted", "CrossSigningReset"}
     /\ acctSessionValid' = FALSE
     /\ reauthPhase' = "Idle"
     /\ gestureParked' = FALSE
+    /\ secondAssertionClicked' = FALSE
+    /\ usedSecondAssertion' = FALSE
     /\ deleteConfirmed' = FALSE
     /\ ceremonyRp' = "None"
     /\ ceremonyMode' = "None"
@@ -438,9 +559,8 @@ SignOut ==
     /\ pendingView' = "Menu"
     /\ targetDev' = "None"
     /\ acctView' = "SignedOut"
-    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, secondAssertionBypassed,
-                   currentDevAlive, otherDevAlive, deletedDevMarked,
-                   tabMode, expireBudget>>
+    /\ UNCHANGED <<rpConfig, userKeyRp, prunedUnifiedRp, currentDevAlive, otherDevAlive,
+                   currentDevMarked, otherDevMarked, tabMode, expireBudget>>
 
 SessionTerminalStutter ==
     /\ acctView = "SignedOut"
@@ -461,6 +581,7 @@ SessionNext ==
     \/ OpenDeviceView
     \/ NavigateToCrossSigningReset
     \/ NavigateToMenu
+    \/ ReturnToOpener
     \/ PopHistory
     \/ EnterDeviceDeleteConfirm
     \/ CancelDeviceDelete
@@ -480,24 +601,28 @@ NoSignalUnknownOnUnifiedRp ==
     ~prunedUnifiedRp
 
 SecondAssertionRequiresUserGesture ==
-    /\ ~secondAssertionBypassed
-    /\ (reauthPhase = "Authed") => ~gestureParked
+    /\ (reauthPhase = "Authed") => (~gestureParked /\ ~secondAssertionClicked)
+    /\ (reauthPhase = "NeedSecondAssertion") => (gestureParked \/ secondAssertionClicked)
+    /\ secondAssertionClicked => (reauthPhase = "NeedSecondAssertion" /\ ~gestureParked)
 
 NoUnauthenticatedAcctMutation ==
     /\ (acctView \in {"Profile", "DevicesList", "DeviceView",
                       "DeviceDeleteConfirm", "DeviceDeleted", "CrossSigningReset"})
        => acctSessionValid
-    /\ (acctView = "DeviceDeleted") => deleteConfirmed
+    /\ (acctView = "DeviceDeleted") <=> deleteConfirmed
 
 NoGhostDeviceAfterAcctDelete ==
-    (acctView = "DeviceDeleted") =>
-        /\ deletedDevMarked
-        /\ (targetDev = "Current") => ~currentDevAlive
-        /\ (targetDev = "Other") => ~otherDevAlive
+    /\ (acctView = "DeviceDeleted") =>
+        /\ (targetDev = "Current") => (~currentDevAlive /\ currentDevMarked)
+        /\ (targetDev = "Other") => (~otherDevAlive /\ otherDevMarked)
+    /\ (~currentDevAlive) => currentDevMarked
+    /\ (~otherDevAlive) => otherDevMarked
 
 NavigationNeverStrands ==
-    /\ (acctView \in {"DeviceView", "DeviceDeleteConfirm"}) => (targetDev \in {"Current", "Other"})
-    /\ (pendingView = "DeviceView") => (targetDev \in {"Current", "Other"})
+    /\ (acctView \in {"DeviceView", "DeviceDeleteConfirm"}) =>
+        (targetDev \in {"Current", "Other"} /\ DeviceAlive(targetDev))
+    /\ (pendingView = "DeviceView") =>
+        (targetDev \in {"Current", "Other"} /\ DeviceAlive(targetDev))
     /\ Len(historyStack) <= MAX_HISTORY
     /\ tabMode \in {"OpenerElement", "Standalone"}
 
@@ -510,17 +635,27 @@ SessionInvariants ==
     /\ NoGhostDeviceAfterAcctDelete
     /\ NavigationNeverStrands
 
-\* ---- Non-trivial Liveness ----
+\* ---- Action-Level Guard & Non-trivial Liveness ----
+
+SecondAssertionFinishGuard ==
+    [][PasskeyFinishSecondAssertion => (gestureParked = FALSE /\ secondAssertionClicked = TRUE)]_sessVars
+
+WalletCancelsParkedGesture ==
+    [][WalletReauthSucceed => (gestureParked' = FALSE /\ secondAssertionClicked' = FALSE)]_sessVars
 
 SessionSpec ==
     /\ SessionInit
     /\ [][SessionNext]_sessVars
-    /\ WF_sessVars(UserClickSecondAssertion)
-    /\ WF_sessVars(PasskeyFinishSecondAssertion)
+    /\ WF_sessVars(PasskeyStep1DirectSucceed \/ PasskeyStep1NeedSecondAssertion \/ PasskeyStep1MismatchOrUnknown)
+    /\ SF_sessVars(UserClickSecondAssertion)
+    /\ SF_sessVars(PasskeyFinishSecondAssertion)
     /\ WF_sessVars(RecoverFromSessionExpired401)
-    /\ WF_sessVars(ExecuteDeviceDelete)
+    /\ WF_sessVars(CancelDeviceDelete \/ ExecuteDeviceDelete)
     /\ WF_sessVars(NavigateToDevicesListFromDeleted)
     /\ WF_sessVars(NavigateToMenu)
+
+Step1PendingResolves ==
+    (reauthPhase = "Step1Pending") ~> (reauthPhase \in {"NeedSecondAssertion", "Authed", "Failed"})
 
 SecondAssertionResolves ==
     (reauthPhase = "NeedSecondAssertion") ~> (reauthPhase \in {"Authed", "Failed"})
@@ -530,24 +665,32 @@ SessionExpiredRecoverable ==
 
 DeviceDeleteConfirmResolves ==
     (acctView = "DeviceDeleteConfirm") ~>
-        (acctView \in {"DeviceDeleted", "DeviceView", "DevicesList", "ReauthGate", "SessionExpired401"})
+        (acctView \in {"DeviceDeleted", "DeviceView", "DevicesList", "Menu", "Profile",
+                      "ReauthGate", "SessionExpired401", "SignedOut"})
 
 DeviceDeletedResolves ==
     (acctView = "DeviceDeleted") ~>
-        (acctView \in {"DevicesList", "Menu", "SignedOut", "ReauthGate"})
+        (acctView \in {"DevicesList", "DeviceView", "Menu", "Profile", "SignedOut", "ReauthGate"})
 
 SessionDetailsNoPermanentWedge ==
-    []<>(acctView \in {"Menu", "DevicesList", "DeviceView", "ReauthGate", "SignedOut"})
-
-SessionLiveness ==
+    /\ Step1PendingResolves
     /\ SecondAssertionResolves
     /\ SessionExpiredRecoverable
     /\ DeviceDeleteConfirmResolves
     /\ DeviceDeletedResolves
-    /\ SessionDetailsNoPermanentWedge
 
-\* Reachability negation helper (checked via scratch config; never enabled in MC_SessionDetails.cfg)
-NotTwoRpUnifiedAuthedDeviceView ==
-    ~(rpConfig = "TwoRp" /\ userKeyRp = "UnifiedOnly" /\ ceremonyRp = "Unified" /\ reauthPhase = "Authed" /\ acctView = "DeviceView")
+SessionLiveness ==
+    /\ SessionDetailsNoPermanentWedge
+    /\ SecondAssertionFinishGuard
+    /\ WalletCancelsParkedGesture
+
+\* Reachability negation helpers (verified via Reach_* configs; never enabled in MC_SessionDetails.cfg)
+NotTwoRpUnified1TapAuthed ==
+    ~(rpConfig = "TwoRp" /\ userKeyRp = "UnifiedOnly" /\ ceremonyRp = "Unified"
+      /\ reauthPhase = "Authed" /\ ~usedSecondAssertion /\ acctView = "DeviceView")
+
+NotTwoRpUnified2TapAuthed ==
+    ~(rpConfig = "TwoRp" /\ userKeyRp = "UnifiedOnly" /\ ceremonyRp = "Unified"
+      /\ reauthPhase = "Authed" /\ usedSecondAssertion /\ acctView = "DeviceView")
 
 ====

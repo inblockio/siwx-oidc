@@ -9,7 +9,7 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 - **TLC toolchain:** `tla2tools.jar` `v1.8.0` (`sha256:28db9aefb82351b7...`)
 - **Element Web tag:** `v1.12.35`
 - **Synapse tag:** `v1.165.0`
-- **Canonical states:** 42 total (28 `OWNED`, 11 `OBSERVED`, 3 `OUT`)
+- **Canonical states:** 53 total (39 `OWNED`, 11 `OBSERVED`, 3 `OUT`)
 
 ## Formal Model Check Results (Positive Models — All Must Pass)
 
@@ -19,7 +19,8 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `MC_GrantDevice.cfg` | SM4 OAuth code, Lua grant rotation & SS4 device lifecycle | 61 | PASS |
 | `CryptoResetQR.tla` | `MC_CryptoResetQR.cfg` | SM3+SM5 Cross-signing, 4S tombstone, reset & QR linking | 130 | PASS |
 | `ClientWindow.tla` | `MC_ClientWindow.cfg` | SM6 Client modal stack, popup, OS overlays & busy timeout | 2040 | PASS |
-| `SystemFlow.tla` | `SystemFlow.cfg` | End-to-end synchronized composition & AlwaysRecoverable | 41 | PASS |
+| `SessionDetails.tla` | `MC_SessionDetails.cfg` | SM7 /account session details, dual-RP passkey re-auth & navigation | 15655 | PASS |
+| `SystemFlow.tla` | `SystemFlow.cfg` | End-to-end synchronized composition & AlwaysRecoverable | 51 | PASS |
 
 ## Negative-Control Bug Reproductions (LegacyMode = TRUE — All Must Fail)
 
@@ -29,11 +30,19 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `Legacy_LiveNoDev.cfg` | Reproduces OS.live-nodev warn-only upsert_device failure | `NoGrantWithoutDevice` | PASS (reproduced) |
 | `CryptoResetQR.tla` | `Legacy_HalfReset.cfg` | Reproduces 2026-12-01 half-reset silent success / QR orphan / U3' / tombstone bugs | `CryptoInvariants` | PASS (reproduced) |
 | `ClientWindow.tla` | `Legacy_WindowWedge.cfg` | Reproduces stacked-modal occlusion and Phase.Busy timeout wedge | `WindowInvariants` | PASS (reproduced) |
+| `SessionDetails.tla` | `Legacy_AccountWrongRpId.cfg` | Reproduces 5bb8957 /account host-RP passkey & unguarded signalUnknownCredential | `UnifiedKeyReachableInTwoRp` | PASS (reproduced) |
 | `SystemFlow.tla` | `SystemFlow_LegacyBugRepro.cfg` | Reproduces cross-layer half-reset escape into shell & orphan QR device | `CrossLayerShellConsistent` | PASS (reproduced) |
+
+## Reachability Proofs (LegacyMode = FALSE — Counterexample Proves Reachability)
+
+| Module | Config | Target State Proven Reachable | Witnessed Negation | Result |
+|---|---|---|---|---|
+| `SessionDetails.tla` | `Reach_TwoRpUnified1Tap.cfg` | 1-tap TwoRp + UnifiedOnly reaches Authed & DeviceView | `NotTwoRpUnified1TapAuthed` | PASS (reachable) |
+| `SessionDetails.tla` | `Reach_TwoRpUnified2Tap.cfg` | 2-tap TwoRp + UnifiedOnly (NeedSecondAssertion -> UserClick -> Authed) reaches DeviceView | `NotTwoRpUnified2TapAuthed` | PASS (reachable) |
 
 ## Coverage Summary
 
-- **OWNED (`siwx-oidc`):** 28/28 states with `mode="asserted"` test markers
+- **OWNED (`siwx-oidc`):** 0/39 states with `mode="asserted"` test markers
 - **OBSERVED (`Element Web` / `Synapse` boundary):** 11/11 states with `mode="asserted"` E2E markers
 - **OUT (explicitly accepted gaps):** 3/3 documented in `spec/tla/accepted_gaps.json`
 
@@ -41,34 +50,45 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 | State ID | Ownership | Marker Status | Suites / Evidence |
 |---|---|---|---|
-| `OWNED_AUTH_IDLE` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_LINK_DONE` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `asserted` | `rust:webauthn` |
-| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `asserted` | `js:loginReducer` |
-| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `asserted` | `rust:webauthn` |
-| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `asserted` | `rust:oidc` |
-| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `asserted` | `rust:oidc` |
-| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `asserted` | `rust:oidc` |
-| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_ACCT_ERASED` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `asserted` | `rust:oidc` |
-| `OWNED_GRANT_ACTIVE` | `OWNED` | `asserted` | `rust:grant` |
-| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `asserted` | `rust:grant` |
-| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `asserted` | `rust:grant_reuse` |
-| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `asserted` | `rust:compat` |
-| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `asserted` | `rust:account` |
-| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `asserted` | `rust:device_auth` |
-| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `asserted` | `rust:device_auth` |
+| `OWNED_AUTH_IDLE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_LINK_DONE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_ERASED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_PASSKEY_UNIFIED_START` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_PASSKEY_LEGACY_FALLBACK` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_MENU` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_PROFILE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_DEVICES_LIST` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_DEVICE_VIEW` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_DEVICE_DELETE_CONFIRM` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_DEVICE_DELETED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_SIGNED_OUT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_ACCT_SESSION_EXPIRED_401` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
 | `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `asserted` | `ew:journey-reset-after-no-recovery` |

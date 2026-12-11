@@ -17,6 +17,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -87,6 +88,24 @@ NEGATIVE_CONTROLS: List[Tuple[str, str, List[str], str]] = [
         "SystemFlow_LegacyBugRepro.cfg",
         ["CrossLayerShellConsistent", "CrossLayerNoOrphanQr"],
         "Reproduces cross-layer half-reset escape into shell & orphan QR device",
+    ),
+]
+
+
+# Reachability proofs (LegacyMode = FALSE): each MUST FAIL in TLC on the negated
+# reachability invariant, witnessing a concrete trace to the target state.
+REACHABILITY_PROOFS: List[Tuple[str, str, List[str], str]] = [
+    (
+        "SessionDetails.tla",
+        "Reach_TwoRpUnified1Tap.cfg",
+        ["NotTwoRpUnified1TapAuthed"],
+        "1-tap TwoRp + UnifiedOnly reaches Authed & DeviceView",
+    ),
+    (
+        "SessionDetails.tla",
+        "Reach_TwoRpUnified2Tap.cfg",
+        ["NotTwoRpUnified2TapAuthed"],
+        "2-tap TwoRp + UnifiedOnly (NeedSecondAssertion -> UserClick -> Authed) reaches DeviceView",
     ),
 ]
 
@@ -171,7 +190,14 @@ def make_work_root() -> Path:
     return p
 
 
-def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path) -> TlcResult:
+def run_tlc(
+    jar: Path,
+    module: str,
+    cfg: str,
+    description: str,
+    work_root: Path,
+    workers: int = 1,
+) -> TlcResult:
     metadir = Path(tempfile.mkdtemp(prefix="tlc_", dir=work_root))
     t0 = time.monotonic()
     try:
@@ -184,7 +210,7 @@ def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path)
             str(jar),
             "tlc2.TLC",
             "-workers",
-            "auto",
+            str(workers),
             "-cleanup",
             "-metadir",
             str(metadir),
@@ -217,8 +243,6 @@ def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path)
         )
     finally:
         shutil.rmtree(metadir, ignore_errors=True)
-        for ttrace in TLA_DIR.glob("*_TTrace_*"):
-            ttrace.unlink(missing_ok=True)
 
 
 def parse_markers(patterns: List[str]) -> Dict[str, List[dict]]:
@@ -301,6 +325,7 @@ def render_ledger(
     tiers: Dict[str, List[str]],
     pos_results: List[TlcResult],
     neg_results: List[Tuple[TlcResult, List[str]]],
+    reach_results: List[Tuple[TlcResult, List[str]]],
     markers: Dict[str, List[dict]],
     accepted_gaps: Dict[str, dict],
 ) -> str:
@@ -341,6 +366,21 @@ def render_ledger(
         inv = r.violated_invariant or "unknown"
         lines.append(
             f"| `{r.module}` | `{r.cfg}` | {r.description} | `{inv}` | PASS (reproduced) |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Reachability Proofs (LegacyMode = FALSE — Counterexample Proves Reachability)",
+            "",
+            "| Module | Config | Target State Proven Reachable | Witnessed Negation | Result |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for r, _expected in reach_results:
+        inv = r.violated_invariant or "unknown"
+        lines.append(
+            f"| `{r.module}` | `{r.cfg}` | {r.description} | `{inv}` | PASS (reachable) |"
         )
 
     def summarize_tier(tier_name: str, ids: List[str]) -> Tuple[int, int]:
@@ -426,6 +466,7 @@ def main() -> int:
 
     pos_results: List[TlcResult] = []
     neg_results: List[Tuple[TlcResult, List[str]]] = []
+    reach_results: List[Tuple[TlcResult, List[str]]] = []
 
     if not args.markers_only:
         assert jar is not None
@@ -433,32 +474,83 @@ def main() -> int:
         total_t0 = time.monotonic()
         failed = False
 
-        print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
-        for module, cfg, desc in POSITIVE_MODELS:
-            res = run_tlc(jar, module, cfg, desc, work_root)
-            pos_results.append(res)
-            status = "PASS" if res.returncode == 0 else "FAIL"
-            print(
-                f"  [{status}] {module} ({cfg}): {res.distinct_states} distinct states "
-                f"in {res.elapsed_s:.2f}s"
-            )
-            if res.returncode != 0:
-                failed = True
-                print(res.output, file=sys.stderr)
+        max_pool = min(4, max(2, os.cpu_count() or 2))
 
-        print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
-        for module, cfg, expected_invs, desc in NEGATIVE_CONTROLS:
-            res = run_tlc(jar, module, cfg, desc, work_root)
-            neg_results.append((res, expected_invs))
-            ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
-            status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
-            print(
-                f"  [{status}] {module} ({cfg}): violated={res.violated_invariant} "
-                f"in {res.elapsed_s:.2f}s"
-            )
-            if not ok:
-                failed = True
-                print(res.output, file=sys.stderr)
+        def tlc_workers_for(cfg: str) -> int:
+            if cfg in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg"):
+                return min(4, max(2, (os.cpu_count() or 2) // 2))
+            return 1
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
+                # Submit heaviest models first so they don't wait behind fast startup-bound jobs,
+                # while still collecting and printing results in canonical declaration order.
+                indexed_jobs = (
+                    [("pos", i, m, c, d) for i, (m, c, d) in enumerate(POSITIVE_MODELS)]
+                    + [("neg", i, m, c, d) for i, (m, c, _e, d) in enumerate(NEGATIVE_CONTROLS)]
+                    + [("reach", i, m, c, d) for i, (m, c, _e, d) in enumerate(REACHABILITY_PROOFS)]
+                )
+                indexed_jobs.sort(key=lambda j: 0 if j[3] in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg") else 1)
+
+                fut_map: Dict[Tuple[str, int], concurrent.futures.Future] = {}
+                for kind, idx, module, cfg, desc in indexed_jobs:
+                    fut_map[(kind, idx)] = pool.submit(
+                        run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg)
+                    )
+
+                pos_futs = [fut_map[("pos", i)] for i in range(len(POSITIVE_MODELS))]
+                neg_futs = [
+                    (fut_map[("neg", i)], expected_invs)
+                    for i, (_m, _c, expected_invs, _d) in enumerate(NEGATIVE_CONTROLS)
+                ]
+                reach_futs = [
+                    (fut_map[("reach", i)], expected_invs)
+                    for i, (_m, _c, expected_invs, _d) in enumerate(REACHABILITY_PROOFS)
+                ]
+
+                print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
+                for fut in pos_futs:
+                    res = fut.result()
+                    pos_results.append(res)
+                    status = "PASS" if res.returncode == 0 else "FAIL"
+                    print(
+                        f"  [{status}] {res.module} ({res.cfg}): {res.distinct_states} distinct states "
+                        f"in {res.elapsed_s:.2f}s"
+                    )
+                    if res.returncode != 0:
+                        failed = True
+                        print(res.output, file=sys.stderr)
+
+                print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
+                for fut, expected_invs in neg_futs:
+                    res = fut.result()
+                    neg_results.append((res, expected_invs))
+                    ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                    status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
+                    print(
+                        f"  [{status}] {res.module} ({res.cfg}): violated={res.violated_invariant} "
+                        f"in {res.elapsed_s:.2f}s"
+                    )
+                    if not ok:
+                        failed = True
+                        print(res.output, file=sys.stderr)
+
+                print("=== TLC Reachability Proofs (LegacyMode = FALSE — must witness target) ===")
+                for fut, expected_invs in reach_futs:
+                    res = fut.result()
+                    reach_results.append((res, expected_invs))
+                    ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                    status = "PASS (reachable)" if ok else "FAIL (target unreachable)"
+                    print(
+                        f"  [{status}] {res.module} ({res.cfg}): witnessed={res.violated_invariant} "
+                        f"in {res.elapsed_s:.2f}s"
+                    )
+                    if not ok:
+                        failed = True
+                        print(res.output, file=sys.stderr)
+        finally:
+            for ttrace in TLA_DIR.glob("*_TTrace_*"):
+                ttrace.unlink(missing_ok=True)
 
         total_elapsed = time.monotonic() - total_t0
         print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")
@@ -509,7 +601,9 @@ def main() -> int:
             return 1
 
     if not args.markers_only:
-        ledger_md = render_ledger(ew_tag, syn_tag, tiers, pos_results, neg_results, markers, accepted_gaps)
+        ledger_md = render_ledger(
+            ew_tag, syn_tag, tiers, pos_results, neg_results, reach_results, markers, accepted_gaps
+        )
         if args.write_ledger:
             LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
             LEDGER_PATH.write_text(ledger_md, encoding="utf-8")

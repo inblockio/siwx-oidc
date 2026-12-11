@@ -2,8 +2,8 @@
 \* End-to-end synchronized composition across the entire login, grant/device,
 \* cross-signing/4S/QR reset, and client-window lifecycle.
 \*
-\* Bridges the four modular specs (AuthIdentity, GrantDevice, CryptoResetQR,
-\* ClientWindow) into one phased journey so TLC exhaustively checks cross-layer
+\* Bridges the five modular specs (AuthIdentity, GrantDevice, CryptoResetQR,
+\* ClientWindow, SessionDetails) into one phased journey so TLC exhaustively checks cross-layer
 \* coupling, deadlock freedom, and global AlwaysRecoverable liveness in < 10 s.
 \*
 \* LegacyMode = TRUE reproduces the 2026-12-01 cross-layer half-reset + QR orphan
@@ -295,6 +295,8 @@ SysSpec ==
                   \/ ResetPopupAutoRetry \/ ResetManualInTabRetry \/ SignOutCleanly
                   \/ AccountReturnToShell \/ AccountDeleteDeviceAndSignOut)
 
-AlwaysRecoverable == <>(stage \in {"Shell", "TerminalClean"})
+AlwaysRecoverable ==
+    /\ <>(stage \in {"Shell", "TerminalClean"})
+    /\ (stage = "AccountManage") ~> (stage \in {"Shell", "TerminalClean"})
 
 ====
