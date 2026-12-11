@@ -168,6 +168,15 @@ pub struct AdminUserRow {
     /// fails the page for the callers that share this row.
     #[serde(default, deserialize_with = "informational_string")]
     pub displayname: Option<String>,
+    /// Whether Synapse marks this account as a server administrator. Synapse's `v2/users`
+    /// responses write it as a bool or `0`/`1`; absent, null or odd values read as `false`
+    /// so callers sharing this row never fail to parse a page.
+    #[serde(default, deserialize_with = "informational_flag")]
+    pub admin: bool,
+    /// The appservice that owns this account, if any (`null` for ordinary users). Absent,
+    /// null or non-string values read as `None` and never fail the row.
+    #[serde(default, deserialize_with = "informational_string")]
+    pub appservice_id: Option<String>,
 }
 
 /// A string that never fails the row: anything else is `None`.
@@ -2764,6 +2773,46 @@ mod tests {
         );
         assert_eq!(name(json!({"name": "@a:hs"})), Some(None));
         assert_eq!(name(json!({"name": "@a:hs", "displayname": 7})), Some(None));
+    }
+
+    /// `admin` is parsed from bool or `0`/`1`, defaulting to `false` without failing the row.
+    #[test]
+    fn a_user_row_reads_the_admin_flag_and_never_fails_on_it() {
+        let flag = |row: serde_json::Value| {
+            serde_json::from_value::<AdminUserRow>(row)
+                .map(|r| r.admin)
+                .ok()
+        };
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 1})), Some(true));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 0})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": true})), Some(true));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": false})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": null})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs"})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": "yes"})), Some(false));
+    }
+
+    /// `appservice_id` is `Some(id)` for a string and `None` for null, absent, or odd values.
+    #[test]
+    fn a_user_row_reads_appservice_id_and_never_fails_on_it() {
+        let appservice = |row: serde_json::Value| {
+            serde_json::from_value::<AdminUserRow>(row)
+                .map(|r| r.appservice_id)
+                .ok()
+        };
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": "bridge-1"})),
+            Some(Some("bridge-1".to_string()))
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": null})),
+            Some(None)
+        );
+        assert_eq!(appservice(json!({"name": "@a:hs"})), Some(None));
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": 42})),
+            Some(None)
+        );
     }
 
     /// The orphan scan asks only for typed accounts (`not_user_type=`); the plain list keeps

@@ -626,6 +626,10 @@ fn steps_timeout() -> std::time::Duration {
 /// The `user_type` the P4 module and the reaper recognise a guest by.
 pub const GUEST_USER_TYPE: &str = "io.inblock.guest";
 
+/// The `user_type` written at account creation for plain-link meeting guests
+/// (Path B CAIP-122 sign-in with the signed guest statement from a `did:key`).
+pub const LINK_GUEST_USER_TYPE: &str = "io.inblock.link_guest";
+
 // ---------------------------------------------------------------------------------
 // /guest/continue
 // ---------------------------------------------------------------------------------
@@ -2026,6 +2030,7 @@ mod tests {
             Some(&e.config),
         )
         .await
+        .map(|o| (o.redirect_url, o.did))
     }
 
     fn redirect_error_of(r: Result<(url::Url, String), CustomError>) -> String {

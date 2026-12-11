@@ -36,6 +36,15 @@ const DAILY_PREFIX: &str = "guest:quota/daily_mint/";
 const REAP_LEASE_PREFIX: &str = "guest:reap:lease/";
 const REAP_RETRY_PREFIX: &str = "guest:reap:retry/";
 const REAP_FAIL_PREFIX: &str = "guest:reap:fail/";
+/// TTL for the plain-link guest `acct_checked` retry fence (seconds).
+const LINK_GUEST_ACCT_CHECKED_TTL_SECS: u64 = 120;
+
+/// Redis key for the plain-link guest `acct_checked` retry fence:
+/// `link_guest:acct_checked:{localpart}`.
+pub fn link_guest_acct_checked_key(localpart: &str) -> String {
+    format!("link_guest:acct_checked:{localpart}")
+}
+
 /// The reaper's per-entry lease: `guest:reap:lease/{localpart}` holds the owner token, with
 /// a `PX` lifetime. `NX` is what keeps two instances off one teardown.
 pub fn reap_lease_key(localpart: &str) -> String {
@@ -1478,6 +1487,57 @@ impl RedisClient {
             .await
             .map_err(|e| anyhow!("guest record lookup: {e}"))?;
         Ok(marker.is_some_and(|m| m.starts_with("guest ")))
+    }
+
+    /// Records that a brand-new plain-link guest localpart passed the Synapse existence check
+    /// before `provision_user` (`SET link_guest:acct_checked:{localpart} "1" EX 120`), so a
+    /// retry after a crash between `provision_user` and `admin_put_user(user_type)` can finish
+    /// tagging its own half-made account while pre-existing untagged accounts stay refused.
+    pub async fn mark_link_guest_acct_checked(&self, localpart: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: () = cmd("SET")
+            .arg(link_guest_acct_checked_key(localpart))
+            .arg("1")
+            .arg("EX")
+            .arg(LINK_GUEST_ACCT_CHECKED_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest mark acct_checked: {e}"))?;
+        Ok(())
+    }
+
+    /// Whether the plain-link guest `acct_checked` fence is live for `localpart`.
+    pub async fn is_link_guest_acct_checked(&self, localpart: &str) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let exists: i64 = cmd("EXISTS")
+            .arg(link_guest_acct_checked_key(localpart))
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest check acct_checked: {e}"))?;
+        Ok(exists > 0)
+    }
+
+    /// Clear the plain-link guest `acct_checked` fence after `user_type` has been written.
+    pub async fn clear_link_guest_acct_checked(&self, localpart: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: i64 = cmd("DEL")
+            .arg(link_guest_acct_checked_key(localpart))
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest clear acct_checked: {e}"))?;
+        Ok(())
     }
 
     /// The fence of a hand-off (`sign_in`, S4b): one script, on Redis `TIME`.
