@@ -164,6 +164,9 @@ pub enum Ceremony {
     /// challenge, then the first assertion's pending recovery while a second
     /// assertion is awaited: `webauthn:unified_ceremony/{digest}`.
     Unified,
+    /// Action + device_id bound to an `/account/passkey/start` `session_id`:
+    /// `webauthn:account_binding/{digest}`.
+    AccountBinding,
 }
 
 impl Ceremony {
@@ -172,6 +175,7 @@ impl Ceremony {
             Ceremony::Challenge => "webauthn:ceremony",
             Ceremony::Link => "webauthn:link_ceremony",
             Ceremony::Unified => "webauthn:unified_ceremony",
+            Ceremony::AccountBinding => "webauthn:account_binding",
         }
     }
 
@@ -181,6 +185,7 @@ impl Ceremony {
             Ceremony::Challenge => "webauthn:challenge",
             Ceremony::Link => "webauthn:link_challenge",
             Ceremony::Unified => "webauthn:unified_challenge",
+            Ceremony::AccountBinding => "webauthn:account_binding_legacy",
         }
     }
 }

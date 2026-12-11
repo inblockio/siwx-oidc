@@ -10,6 +10,7 @@ let CURRENT_ACTION = INITIAL_ACTION;
 let CURRENT_DEVICE_ID = INITIAL_DEVICE_ID;
 let AUTHED = document.body.dataset.authenticated === 'true';
 let CSRF = document.body.dataset.csrf || '';
+let ACTION_SEQ = 0;
 
 const DELETED_DEVICE_IDS = new Set();
 const KNOWN_DEVICE_NAMES = Object.create(null);
@@ -277,6 +278,7 @@ function authButtonsHtml(disabled) {
 }
 
 function renderAuthGate(action, deviceId, statusMessage, phaseOverride) {
+  ACTION_SEQ += 1;
   CURRENT_ACTION = action || '';
   CURRENT_DEVICE_ID = deviceId || '';
   updateDocumentTitle(CURRENT_ACTION);
@@ -326,6 +328,12 @@ function renderAuthGate(action, deviceId, statusMessage, phaseOverride) {
       } else if (canon === 'org.matrix.device_delete') {
         controls.innerHTML =
           '<button class="btn btn-danger" id="btn-confirm" data-acct-auth="confirm"><span>Sign out this device</span></button>';
+      } else if (canon === 'org.matrix.cross_signing_reset') {
+        controls.innerHTML =
+          '<button class="btn btn-primary" id="btn-confirm" data-acct-auth="confirm"><span>Reset encryption keys</span></button>';
+      } else if (canon === 'io.inblock.account_reactivate') {
+        controls.innerHTML =
+          '<button class="btn btn-primary" id="btn-confirm" data-acct-auth="confirm"><span>Reactivate account</span></button>';
       } else {
         controls.innerHTML = '<p class="subtitle" id="auto-hint">Loading…</p>';
       }
@@ -391,6 +399,16 @@ async function navigateView(action, deviceId, opts) {
     return;
   }
 
+  const READ_ONLY_VIEWS = [
+    'org.matrix.profile',
+    'org.matrix.devices_list',
+    'org.matrix.device_view'
+  ];
+  if (opts.fromPop && READ_ONLY_VIEWS.indexOf(canon) === -1) {
+    renderAuthGate(CURRENT_ACTION, CURRENT_DEVICE_ID);
+    return;
+  }
+
   if (
     (canon === 'org.matrix.device_view') &&
     CURRENT_DEVICE_ID &&
@@ -425,8 +443,28 @@ window.addEventListener('popstate', (ev) => {
 
 // -- Session-backed action (no fresh signature) ------------------------------
 
+function renderAutoRunRecovery(action, deviceId) {
+  const controls = $('auth-controls');
+  if (controls && $('auto-hint')) {
+    controls.innerHTML =
+      '<button type="button" class="btn btn-primary" data-act="org.matrix.devices_list">Your sessions</button>' +
+      '<button type="button" class="btn btn-secondary" id="btn-auto-retry">Try again</button>';
+    const retryBtn = $('btn-auto-retry');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        const c = $('auth-controls');
+        if (c) c.innerHTML = '<p class="subtitle" id="auto-hint">Loading…</p>';
+        accountAction(action, deviceId, { isAutoRun: true });
+      };
+    }
+  }
+  const overviewWrap = $('auth-overview-wrap');
+  if (overviewWrap) overviewWrap.classList.remove('hidden');
+}
+
 async function accountAction(action, deviceId, opts) {
   opts = opts || {};
+  const seq = ++ACTION_SEQ;
   hideStatus();
   try {
     const r = await fetch(BASE + '/account/action', {
@@ -434,8 +472,10 @@ async function accountAction(action, deviceId, opts) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: action, device_id: deviceId || null, csrf: CSRF })
     });
+    if (seq !== ACTION_SEQ) return false;
     if (r.ok) {
       const data = await r.json();
+      if (seq !== ACTION_SEQ) return false;
       if (data.csrf) CSRF = data.csrf;
       renderOutcome(data);
       return true;
@@ -454,15 +494,27 @@ async function accountAction(action, deviceId, opts) {
       );
       return false;
     }
-    if (opts.fromPop && canonicalActionName(action) === 'org.matrix.device_view') {
-      if (deviceId) DELETED_DEVICE_IDS.add(deviceId);
+    const errText = await r.text();
+    if (seq !== ACTION_SEQ) return false;
+    if (
+      opts.fromPop &&
+      canonicalActionName(action) === 'org.matrix.device_view' &&
+      errText.indexOf('not among your active sessions') !== -1
+    ) {
       await navigateView('org.matrix.devices_list', null, { historyMode: 'replace' });
       return false;
     }
-    showStatus((await r.text()) || 'Action failed.');
+    showStatus(errText || 'Action failed.');
+    if (opts.isAutoRun || $('auto-hint')) {
+      renderAutoRunRecovery(action, deviceId);
+    }
     return false;
   } catch (e) {
+    if (seq !== ACTION_SEQ) return false;
     showStatus('Error: ' + (e.message || e));
+    if (opts.isAutoRun || $('auto-hint')) {
+      renderAutoRunRecovery(action, deviceId);
+    }
     return false;
   }
 }
@@ -510,6 +562,7 @@ async function authWallet() {
     });
     if (r.ok) {
       const data = await r.json();
+      ACTION_SEQ += 1;
       AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
       renderOutcome(data);
     } else {
@@ -575,6 +628,7 @@ async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegac
       return;
     }
     hideSecondAssertion();
+    ACTION_SEQ += 1;
     AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
     renderOutcome(data);
     return;
@@ -605,7 +659,12 @@ async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegac
 
 function handlePasskeyCatch(e) {
   if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) {
-    showStatus('No passkey was used. Try "Use a different passkey" above, approve on another device, or sign with your wallet.');
+    const scopeVis = $('passkey-scope') && !$('passkey-scope').classList.contains('hidden');
+    showStatus(
+      scopeVis
+        ? 'No passkey was used. Try "Use a different passkey" above, or sign with your wallet.'
+        : 'No passkey was used. Try again or sign with your wallet.'
+    );
   } else {
     showStatus('Passkey error: ' + (e.message || e));
   }
@@ -640,7 +699,12 @@ async function authPasskey(forceAll, useLegacy) {
     const startR = await fetch(BASE + '/account/passkey/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: CURRENT_ACTION, all: !!forceAll, legacy: legacy })
+      body: JSON.stringify({
+        action: CURRENT_ACTION,
+        device_id: CURRENT_DEVICE_ID || null,
+        all: !!forceAll,
+        legacy: legacy
+      })
     });
     if (!startR.ok) { showStatus('Failed to start passkey authentication.'); return; }
     const startData = await startR.json();
@@ -767,6 +831,9 @@ function renderOutcome(data) {
       if (deletedId && deletedId === ENTRY_DEVICE_ID) {
         clearSessionNavState();
       }
+      CURRENT_ACTION = 'org.matrix.devices_list';
+      CURRENT_DEVICE_ID = '';
+      replaceViewHistory('org.matrix.devices_list', null);
       const deletedLabel = deletedName && deletedId
         ? deletedName + ' (' + deletedId + ')'
         : (deletedId || 'the selected session');
@@ -1034,6 +1101,7 @@ function syncSignOut() {
 }
 
 async function signOut() {
+  ACTION_SEQ += 1;
   hideStatus();
   try {
     const r = await fetch(BASE + '/account/sign_out', { method: 'POST' });
@@ -1069,7 +1137,7 @@ document.addEventListener('click', (ev) => {
     if (AUTHED) {
       ev.preventDefault();
       navigateView('', null, { historyMode: 'push' });
-    } else if (!CURRENT_ACTION) {
+    } else if (document.body.dataset.uiPhase === 'menu') {
       ev.preventDefault();
     }
     return;
@@ -1195,7 +1263,16 @@ document.addEventListener('click', (ev) => {
   const dev = actBtn.getAttribute('data-dev') || null;
   const canon = canonicalActionName(act);
   if (canon === 'org.matrix.device_delete') {
-    accountAction(act, dev);
+    if (actBtn.disabled) return;
+    actBtn.disabled = true;
+    const origText = actBtn.textContent;
+    actBtn.textContent = 'Signing out...';
+    accountAction(act, dev).finally(() => {
+      if (actBtn.isConnected) {
+        actBtn.disabled = false;
+        actBtn.textContent = origText;
+      }
+    });
     return;
   }
   const mode = actBtn.id === 'btn-devices-refresh' ? 'none' : 'push';
@@ -1220,5 +1297,5 @@ document.addEventListener('click', (ev) => {
     'io.inblock.account_reactivate', 'org.matrix.account_reactivate',
     'org.matrix.cross_signing_reset'
   ];
-  if (AUTO_RUN.indexOf(CURRENT_ACTION) !== -1) accountAction(CURRENT_ACTION, CURRENT_DEVICE_ID);
+  if (AUTO_RUN.indexOf(CURRENT_ACTION) !== -1) accountAction(CURRENT_ACTION, CURRENT_DEVICE_ID, { isAutoRun: true });
 })();

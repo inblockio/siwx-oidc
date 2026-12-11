@@ -523,6 +523,20 @@ impl RedisClient {
         .await
     }
 
+    /// Read a ceremony's state without deleting it (used to preserve
+    /// `/account/passkey` action/device binding across `NeedSecondAssertion`).
+    pub async fn peek_ceremony_state(
+        &self,
+        ceremony: Ceremony,
+        id: &str,
+    ) -> Result<Option<String>> {
+        self.peek(&[
+            &ceremony_key(ceremony, id),
+            &legacy_ceremony_key(ceremony, id),
+        ])
+        .await
+    }
+
     pub async fn new(url: &Url) -> Result<Self> {
         let manager = ConnectionManager::new(url.as_str())
             .context("Could not build Redis connection manager")?;
@@ -3476,13 +3490,25 @@ mod tests {
         let Some(client) = crate::test_support::redis().await else {
             return;
         };
-        for ceremony in [Ceremony::Challenge, Ceremony::Link] {
+        for ceremony in [
+            Ceremony::Challenge,
+            Ceremony::Link,
+            Ceremony::AccountBinding,
+        ] {
             let id = format!("device_passkey_CER-{}", unique_nonce());
             client
                 .put_ceremony_state(ceremony, &id, "state", 60)
                 .await
                 .unwrap();
             assert_eq!(stored_anywhere(&client, &id).await, Vec::<String>::new());
+            assert_eq!(
+                client
+                    .peek_ceremony_state(ceremony, &id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("state")
+            );
             assert_eq!(
                 client
                     .take_ceremony_state(ceremony, &id)
@@ -3502,6 +3528,7 @@ mod tests {
                 Ceremony::Challenge => format!("webauthn:challenge/{old}"),
                 Ceremony::Link => format!("webauthn:link_challenge/{old}"),
                 Ceremony::Unified => format!("webauthn:unified_challenge/{old}"),
+                Ceremony::AccountBinding => format!("webauthn:account_binding_legacy/{old}"),
             };
             client.set_ex_raw(&legacy, "old-state", 60).await.unwrap();
             assert_eq!(

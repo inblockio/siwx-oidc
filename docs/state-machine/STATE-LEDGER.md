@@ -6,7 +6,7 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 ## Pinned Verification Boundary
 
-- **TLC toolchain:** `tla2tools.jar` `v1.8.0` (`sha256:28db9aefb82351b7...`)
+- **TLC toolchain:** `tla2tools.jar` `v1.7.4` (`sha256:936a262061c91469...`)
 - **Element Web tag:** `v1.12.35`
 - **Synapse tag:** `v1.165.0`
 - **Canonical states:** 53 total (39 `OWNED`, 11 `OBSERVED`, 3 `OUT`)

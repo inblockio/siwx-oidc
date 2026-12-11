@@ -835,6 +835,10 @@ async fn device_passkey_start_handler(
         legacy,
     )
     .await?;
+    // Only advertise detected_mxid when the picker is actually scoped (allowCredentials non-empty).
+    if rcr.public_key.allow_credentials.is_empty() {
+        detected_mxid = None;
+    }
     Ok(Json(AuthenticateStartResponse {
         challenge: rcr,
         detected_mxid,
@@ -1577,15 +1581,21 @@ async fn account_passkey_start_handler(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, CustomError> {
     let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    if action.is_empty() {
-        return Err(CustomError::BadRequest("Missing action".to_string()));
-    }
+    let _parsed_action = account::parse_action(action)?;
+    let device_id = payload
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     let legacy = payload
         .get("legacy")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let force_all = payload_force_all(&payload);
-    let session_id = format!("account_passkey_{}", uuid::Uuid::new_v4());
+    let session_id = format!(
+        "{}{}",
+        account::ACCOUNT_PASSKEY_CEREMONY_PREFIX,
+        uuid::Uuid::new_v4()
+    );
     // Identity-scope the account re-auth picker to the OWNER's own passkeys when their
     // opaque `siwx_user` login cookie is present (Path=/ reaches this endpoint). The
     // offer is never the security check: `reject_if_new_identity` + the proven DID at
@@ -1612,18 +1622,21 @@ async fn account_passkey_start_handler(
         legacy,
     )
     .await?;
+    account::bind_passkey_ceremony(&state.redis_client, &session_id, action, device_id).await?;
     let mut value = serde_json::to_value(&rcr)
         .map_err(|e| anyhow::anyhow!("Failed to serialize challenge: {}", e))?;
     value["session_id"] = serde_json::json!(session_id);
     value["linked_passkey_login"] = serde_json::json!(state.rp_dispatch.unified.is_some());
-    if let Some(mxid) = detected_mxid_for(
-        state.synapse_client.as_deref(),
-        state.config.matrix_server_name.as_deref(),
-        scope_did.as_deref(),
-    )
-    .await
-    {
-        value["detected_mxid"] = serde_json::json!(mxid);
+    if !rcr.public_key.allow_credentials.is_empty() {
+        if let Some(mxid) = detected_mxid_for(
+            state.synapse_client.as_deref(),
+            state.config.matrix_server_name.as_deref(),
+            scope_did.as_deref(),
+        )
+        .await
+        {
+            value["detected_mxid"] = serde_json::json!(mxid);
+        }
     }
     Ok(Json(value))
 }
@@ -3814,7 +3827,10 @@ mod account_passkey_two_rp_tests {
         two_rp_state_with_synapse(redis, None)
     }
 
-    fn single_rp_state(redis: RedisClient) -> AppState {
+    fn single_rp_state_with_synapse(
+        redis: RedisClient,
+        synapse: Option<Arc<SynapseClient>>,
+    ) -> AppState {
         let base = url::Url::parse(TWO_RP_BASE).unwrap();
         let (wa_config, rp_dispatch) =
             wa::build_rp_dispatch(&base, None, None, None).expect("build single-RP dispatch");
@@ -3832,8 +3848,12 @@ mod account_passkey_two_rp_tests {
             redis_client: redis,
             webauthn: Arc::new(wa_config.webauthn),
             rp_dispatch: Arc::new(rp_dispatch),
-            synapse_client: None,
+            synapse_client: synapse,
         }
+    }
+
+    fn single_rp_state(redis: RedisClient) -> AppState {
+        single_rp_state_with_synapse(redis, None)
     }
 
     async fn seed_legacy_passkey(redis: &RedisClient, pk: &aqua_auth::SoftPasskey) -> String {
@@ -4377,6 +4397,377 @@ mod account_passkey_two_rp_tests {
             .await
             .is_none());
     }
+
+    #[tokio::test]
+    async fn account_passkey_rejects_cross_ceremony_session_id_and_action_or_device_mismatch() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis.clone())).await;
+        let client = reqwest::Client::new();
+
+        // (a) Submitting a device_passkey_* or login session_id to /account/passkey/finish is rejected (400).
+        for foreign_sid in ["device_passkey_ABCD-1234", "login_session_uuid_5678"] {
+            let pk_foreign = aqua_auth::SoftPasskey::new_seeded(210, UNIFIED_RP);
+            let _ = wa::authenticate_start(
+                two_rp_state(redis.clone()).rp_dispatch.as_ref(),
+                &redis,
+                foreign_sid,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            let mut body =
+                pkc_json(&pk_foreign.assert(&aqua_auth::AssertOpts::new(b"ignored", TWO_RP_BASE)));
+            body["action"] = serde_json::json!("org.matrix.profile");
+            body["session_id"] = serde_json::json!(foreign_sid);
+            let resp = client
+                .post(format!("{base}/account/passkey/finish"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "foreign session_id {foreign_sid} must be rejected 400"
+            );
+        }
+
+        // (b) Tap 1 started for org.matrix.profile -> Tap 2 submitted with io.inblock.account_erase -> rejected 400!
+        let start_b: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid_b = start_b["session_id"].as_str().unwrap().to_string();
+        let ch_b = URL_SAFE_NO_PAD
+            .decode(start_b["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_b = aqua_auth::SoftPasskey::new_seeded(211, UNIFIED_RP);
+        let mut tap1_b = pkc_json(&pk_b.assert(&aqua_auth::AssertOpts::new(&ch_b, TWO_RP_BASE)));
+        tap1_b["action"] = serde_json::json!("org.matrix.profile");
+        tap1_b["session_id"] = serde_json::json!(sid_b);
+        let r1_b = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap1_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1_b.status(), StatusCode::OK);
+        let j1_b: serde_json::Value = r1_b.json().await.unwrap();
+        assert_eq!(j1_b["need_second_assertion"], true);
+
+        let ch2_b = URL_SAFE_NO_PAD
+            .decode(j1_b["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut tap2_b = pkc_json(&pk_b.assert(&aqua_auth::AssertOpts::new(&ch2_b, TWO_RP_BASE)));
+        tap2_b["action"] = serde_json::json!("io.inblock.account_erase");
+        tap2_b["session_id"] = serde_json::json!(sid_b);
+        let r2_b = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap2_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r2_b.status(),
+            StatusCode::BAD_REQUEST,
+            "swapping action between Tap 1 and Tap 2 must be rejected 400"
+        );
+
+        // (c) Tap 1 started for device_id DEV_A -> Tap 2 submitted with DEV_B -> rejected 400!
+        let start_c: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.device_view", "device_id": "DEV_A" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid_c = start_c["session_id"].as_str().unwrap().to_string();
+        let ch_c = URL_SAFE_NO_PAD
+            .decode(start_c["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_c = aqua_auth::SoftPasskey::new_seeded(212, UNIFIED_RP);
+        let mut tap1_c = pkc_json(&pk_c.assert(&aqua_auth::AssertOpts::new(&ch_c, TWO_RP_BASE)));
+        tap1_c["action"] = serde_json::json!("org.matrix.device_view");
+        tap1_c["device_id"] = serde_json::json!("DEV_A");
+        tap1_c["session_id"] = serde_json::json!(sid_c);
+        let r1_c = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap1_c)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1_c.status(), StatusCode::OK);
+        let j1_c: serde_json::Value = r1_c.json().await.unwrap();
+        assert_eq!(j1_c["need_second_assertion"], true);
+
+        let ch2_c = URL_SAFE_NO_PAD
+            .decode(j1_c["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut tap2_c = pkc_json(&pk_c.assert(&aqua_auth::AssertOpts::new(&ch2_c, TWO_RP_BASE)));
+        tap2_c["action"] = serde_json::json!("org.matrix.device_view");
+        tap2_c["device_id"] = serde_json::json!("DEV_B");
+        tap2_c["session_id"] = serde_json::json!(sid_c);
+        let r2_c = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap2_c)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r2_c.status(),
+            StatusCode::BAD_REQUEST,
+            "swapping device_id between Tap 1 and Tap 2 must be rejected 400"
+        );
+
+        // (d) Tap 2 replay rejection after Done on org.matrix.profile.
+        let start_d: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid_d = start_d["session_id"].as_str().unwrap().to_string();
+        let ch_d = URL_SAFE_NO_PAD
+            .decode(start_d["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_d = aqua_auth::SoftPasskey::new_seeded(213, UNIFIED_RP);
+        let mut tap1_d = pkc_json(&pk_d.assert(&aqua_auth::AssertOpts::new(&ch_d, TWO_RP_BASE)));
+        tap1_d["action"] = serde_json::json!("org.matrix.profile");
+        tap1_d["session_id"] = serde_json::json!(sid_d);
+        let j1_d: serde_json::Value = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap1_d)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(j1_d["need_second_assertion"], true);
+
+        let ch2_d = URL_SAFE_NO_PAD
+            .decode(j1_d["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut tap2_d = pkc_json(&pk_d.assert(&aqua_auth::AssertOpts::new(&ch2_d, TWO_RP_BASE)));
+        tap2_d["action"] = serde_json::json!("org.matrix.profile");
+        tap2_d["session_id"] = serde_json::json!(sid_d);
+        let ok_d = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap2_d)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_d.status(), StatusCode::OK);
+
+        let replay_d = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&tap2_d)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            replay_d.status(),
+            StatusCode::BAD_REQUEST,
+            "Tap 2 replay after Done must be rejected 400"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_passkey_unknown_credential_401_and_detected_mxid_only_when_scoped() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let base = serve_account_passkey(two_rp_state(redis.clone())).await;
+        let client = reqwest::Client::new();
+
+        // siwx_user cookie for a DID with 0 stored credentials -> allowCredentials empty -> NO detected_mxid!
+        let unscoped_did = "did:pkh:eip155:1:0x1111111111111111111111111111111111111111";
+        let user_tok = redis.create_user_session(unscoped_did).await.unwrap();
+        for legacy in [false, true] {
+            let start: serde_json::Value = client
+                .post(format!("{base}/account/passkey/start"))
+                .header(header::COOKIE, format!("siwx_user={user_tok}"))
+                .json(&serde_json::json!({ "action": "org.matrix.profile", "legacy": legacy }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(start["publicKey"]["allowCredentials"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            assert!(
+                start.get("detected_mxid").is_none(),
+                "detected_mxid must be omitted when allowCredentials is empty (legacy={legacy})"
+            );
+        }
+
+        // Legacy RP assertion with an unregistered credential -> 401 unknown_credential.
+        let start_leg: serde_json::Value = client
+            .post(format!("{base}/account/passkey/start"))
+            .json(&serde_json::json!({ "action": "org.matrix.profile", "legacy": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch = URL_SAFE_NO_PAD
+            .decode(start_leg["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_unknown = aqua_auth::SoftPasskey::new_seeded(214, LEGACY_RP);
+        let mut body = pkc_json(&pk_unknown.assert(&aqua_auth::AssertOpts::new(&ch, TWO_RP_BASE)));
+        body["action"] = serde_json::json!("org.matrix.profile");
+        body["session_id"] = start_leg["session_id"].clone();
+        let resp = client
+            .post(format!("{base}/account/passkey/finish"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let err: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(err["error"], "unknown_credential");
+        assert_eq!(
+            err["credential_id"],
+            URL_SAFE_NO_PAD.encode(&pk_unknown.credential_id)
+        );
+        redis.revoke_own_sessions(unscoped_did).await.ok();
+    }
+
+    #[tokio::test]
+    async fn account_passkey_legacy_and_single_rp_enforce_guest_and_deactivated_gates() {
+        use std::collections::HashSet;
+
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let pk_active = aqua_auth::SoftPasskey::new_seeded(215, LEGACY_RP);
+        let pk_deact = aqua_auth::SoftPasskey::new_seeded(216, LEGACY_RP);
+        let pk_guest = aqua_auth::SoftPasskey::new_seeded(217, LEGACY_RP);
+
+        let c_active = seed_legacy_passkey(&redis, &pk_active).await;
+        let c_deact = seed_legacy_passkey(&redis, &pk_deact).await;
+        let c_guest = seed_legacy_passkey(&redis, &pk_guest).await;
+
+        let lp_active = siwx_oidc::mxid::localpart_for(&pk_active.did());
+        let lp_deact = siwx_oidc::mxid::localpart_for(&pk_deact.did());
+        let lp_guest = siwx_oidc::mxid::localpart_for(&pk_guest.did());
+
+        let (synapse, handle) = account::gate_test_helpers::spawn_gate_homeserver(
+            HashSet::from([lp_active, lp_deact.clone(), lp_guest.clone()]),
+            HashSet::from([lp_deact]),
+        )
+        .await;
+        let synapse = Arc::new(synapse);
+
+        let guest_key = siwx_oidc::db::guest_invites::guest_account_key(&lp_guest);
+        redis.sadd_raw_for_test(&guest_key, "x").await;
+
+        let two_rp_base = serve_account_passkey(two_rp_state_with_synapse(
+            redis.clone(),
+            Some(synapse.clone()),
+        ))
+        .await;
+        let single_rp_base =
+            serve_account_passkey(single_rp_state_with_synapse(redis.clone(), Some(synapse))).await;
+        let client = reqwest::Client::new();
+
+        async fn finish_legacy(
+            client: &reqwest::Client,
+            base: &str,
+            pk: &aqua_auth::SoftPasskey,
+            action: &str,
+            legacy_flag: bool,
+        ) -> reqwest::Response {
+            let start: serde_json::Value = client
+                .post(format!("{base}/account/passkey/start"))
+                .json(&serde_json::json!({ "action": action, "legacy": legacy_flag }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ch = URL_SAFE_NO_PAD
+                .decode(start["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap();
+            let mut body = pkc_json(&pk.assert(&aqua_auth::AssertOpts::new(&ch, TWO_RP_BASE)));
+            body["action"] = serde_json::json!(action);
+            body["session_id"] = start["session_id"].clone();
+            client
+                .post(format!("{base}/account/passkey/finish"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        for (label, base, legacy_flag) in [
+            ("two-RP legacy arm", two_rp_base.as_str(), true),
+            ("single-RP arm", single_rp_base.as_str(), false),
+        ] {
+            let r_guest =
+                finish_legacy(&client, base, &pk_guest, "org.matrix.profile", legacy_flag).await;
+            assert_eq!(r_guest.status(), StatusCode::FORBIDDEN, "{label} guest");
+
+            let r_deact =
+                finish_legacy(&client, base, &pk_deact, "org.matrix.profile", legacy_flag).await;
+            assert_eq!(
+                r_deact.status(),
+                StatusCode::UNAUTHORIZED,
+                "{label} deactivated"
+            );
+
+            let r_react = finish_legacy(
+                &client,
+                base,
+                &pk_deact,
+                "io.inblock.account_reactivate",
+                legacy_flag,
+            )
+            .await;
+            assert_eq!(
+                r_react.status(),
+                StatusCode::OK,
+                "{label} reactivate exempt"
+            );
+
+            let r_ok =
+                finish_legacy(&client, base, &pk_active, "org.matrix.profile", legacy_flag).await;
+            assert_eq!(r_ok.status(), StatusCode::OK, "{label} active");
+        }
+
+        redis.del_raw(&guest_key).await.ok();
+        for (pk, c) in [
+            (&pk_active, &c_active),
+            (&pk_deact, &c_deact),
+            (&pk_guest, &c_guest),
+        ] {
+            redis
+                .del_raw(&format!("webauthn:credential/{c}"))
+                .await
+                .ok();
+            redis.index_remove_passkey(&pk.did(), c).await.ok();
+            redis.revoke_own_sessions(&pk.did()).await.ok();
+        }
+        handle.abort();
+    }
 }
 
 #[cfg(test)]
@@ -4717,5 +5108,131 @@ mod device_passkey_two_rp_tests {
             .del_raw(&format!("webauthn:credential/{cred_b64}"))
             .await
             .ok();
+    }
+
+    #[tokio::test]
+    async fn device_passkey_unknown_credential_tap2_replay_and_detected_mxid_only_when_scoped() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let state = two_rp_state(redis.clone());
+        let cfg = state.config.clone();
+        let base = serve_device_passkey(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. siwx_user cookie with 0 stored credentials -> allowCredentials empty -> NO detected_mxid!
+        let unscoped_did = "did:pkh:eip155:1:0x2222222222222222222222222222222222222222";
+        let user_tok = redis.create_user_session(unscoped_did).await.unwrap();
+        let code_scope = issue_code(&redis, &cfg).await;
+        for legacy in [false, true] {
+            let start: serde_json::Value = client
+                .post(format!("{base}/device/passkey/start"))
+                .header(header::COOKIE, format!("siwx_user={user_tok}"))
+                .json(&serde_json::json!({ "user_code": code_scope, "legacy": legacy }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(start["publicKey"]["allowCredentials"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            assert!(
+                start.get("detected_mxid").is_none(),
+                "device start detected_mxid must be omitted when allowCredentials is empty"
+            );
+        }
+
+        // 2. Legacy RP assertion with unregistered credential -> 401 unknown_credential.
+        let code_unk = issue_code(&redis, &cfg).await;
+        let start_unk: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code_unk, "legacy": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch_unk = URL_SAFE_NO_PAD
+            .decode(start_unk["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_unk = aqua_auth::SoftPasskey::new_seeded(305, LEGACY_RP);
+        let mut body_unk =
+            pkc_json(&pk_unk.assert(&aqua_auth::AssertOpts::new(&ch_unk, TWO_RP_BASE)));
+        body_unk["user_code"] = serde_json::json!(code_unk);
+        body_unk["session_id"] = start_unk["session_id"].clone();
+        let resp_unk = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&body_unk)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_unk.status(), StatusCode::UNAUTHORIZED);
+        let err_unk: serde_json::Value = resp_unk.json().await.unwrap();
+        assert_eq!(err_unk["error"], "unknown_credential");
+        assert_eq!(
+            err_unk["credential_id"],
+            URL_SAFE_NO_PAD.encode(&pk_unk.credential_id)
+        );
+
+        // 3. Tap 2 replay after approval is rejected 400.
+        let code_rep = issue_code(&redis, &cfg).await;
+        let start_rep: serde_json::Value = client
+            .post(format!("{base}/device/passkey/start"))
+            .json(&serde_json::json!({ "user_code": code_rep }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch1 = URL_SAFE_NO_PAD
+            .decode(start_rep["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk_rep = aqua_auth::SoftPasskey::new_seeded(306, UNIFIED_RP);
+        let mut tap1 = pkc_json(&pk_rep.assert(&aqua_auth::AssertOpts::new(&ch1, TWO_RP_BASE)));
+        tap1["user_code"] = serde_json::json!(code_rep);
+        tap1["session_id"] = start_rep["session_id"].clone();
+        let j1: serde_json::Value = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&tap1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(j1["need_second_assertion"], true);
+
+        let ch2 = URL_SAFE_NO_PAD
+            .decode(j1["options"]["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        let mut tap2 = pkc_json(&pk_rep.assert(&aqua_auth::AssertOpts::new(&ch2, TWO_RP_BASE)));
+        tap2["user_code"] = serde_json::json!(code_rep);
+        tap2["session_id"] = start_rep["session_id"].clone();
+        let ok_rep = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&tap2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_rep.status(), StatusCode::OK);
+
+        let replay = client
+            .post(format!("{base}/device/passkey/finish"))
+            .json(&tap2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.status(),
+            StatusCode::BAD_REQUEST,
+            "device Tap 2 replay after approval must be rejected 400"
+        );
+
+        redis.revoke_own_sessions(unscoped_did).await.ok();
     }
 }

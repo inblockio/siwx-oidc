@@ -785,6 +785,11 @@ pub async fn authenticate_start_with_hint(
             unified_request_options(&unified.rp_id, &fresh_challenge(), &[])?
         }
         _ => {
+            // Clear any prior unified Tap 1 pending state when restarting on legacy RP
+            // with the same session_id (e.g. /device or /webauthn/authenticate).
+            let _ = redis
+                .take_ceremony_state(Ceremony::Unified, session_id)
+                .await;
             let (rcr, _auth_state) = dispatch
                 .legacy_webauthn
                 .start_discoverable_authentication()
@@ -3624,5 +3629,42 @@ mod tests {
             .await
             .expect("first assertion");
         assert!(login_hint_cookie(&dispatch, &second).is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_restart_clears_stale_unified_ceremony_state_on_same_session() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let dispatch = two_rp_dispatch();
+        let pk = passkey(18);
+        let (sid, ch) = unified_start(&dispatch, &redis, "u8", None).await;
+        let first = assertion_by(&pk, &ch, |_| {});
+        let step = verify_credential_step(&redis, &sid, &dispatch, &first, &[])
+            .await
+            .expect("first assertion");
+        assert!(matches!(step, LoginStep::NeedSecondAssertion(_)));
+        assert!(
+            redis
+                .peek_ceremony_state(Ceremony::Unified, &sid)
+                .await
+                .unwrap()
+                .is_some(),
+            "NeedSecondAssertion must leave Ceremony::Unified pending in Redis"
+        );
+
+        // Restarting the same session_id with legacy=true must clear Ceremony::Unified.
+        let rcr = authenticate_start_with_hint(&dispatch, &redis, &sid, None, true, None)
+            .await
+            .expect("legacy restart succeeds");
+        assert_eq!(rcr.public_key.rp_id, dispatch.legacy_rp_id);
+        assert!(
+            redis
+                .take_ceremony_state(Ceremony::Unified, &sid)
+                .await
+                .unwrap()
+                .is_none(),
+            "legacy restart must clear stale Ceremony::Unified state"
+        );
     }
 }

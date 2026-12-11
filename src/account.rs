@@ -19,7 +19,7 @@ use crate::localpart::resolve_identity;
 use crate::oidc::{constant_time_eq, CustomError};
 use crate::synapse_client::{DeviceInfo, SynapseClient};
 use crate::webauthn as wa;
-use siwx_oidc::db::{DBClient, OwnSession, RedisClient, CAIP122_NONCE_TTL_SECS};
+use siwx_oidc::db::{Ceremony, DBClient, OwnSession, RedisClient, CAIP122_NONCE_TTL_SECS};
 
 // -- Authenticated account-management session ---------------------------------
 //
@@ -319,12 +319,25 @@ pub fn canonical_action(action: &str) -> Option<Action> {
 /// `action`, then re-auth POSTs an empty action string; surfacing "Missing
 /// action" (rather than "Unsupported action: ") tells the client this is a
 /// menu-only page, not a bad action.
-fn parse_action(raw: &str) -> Result<Action, CustomError> {
+pub(crate) fn parse_action(raw: &str) -> Result<Action, CustomError> {
     if raw.is_empty() {
         return Err(CustomError::BadRequest("Missing action".to_string()));
     }
     canonical_action(raw)
         .ok_or_else(|| CustomError::BadRequest(format!("Unsupported action: {}", raw)))
+}
+
+pub(crate) fn canonical_action_str(action: Action) -> &'static str {
+    match action {
+        Action::Profile => "org.matrix.profile",
+        Action::DevicesList => "org.matrix.devices_list",
+        Action::DeviceView => "org.matrix.device_view",
+        Action::DeviceDelete => "org.matrix.device_delete",
+        Action::CrossSigningReset => ACTION_CROSS_SIGNING_RESET,
+        Action::AccountDeactivate => "org.matrix.account_deactivate",
+        Action::AccountErase => ACTION_ACCOUNT_ERASE,
+        Action::Reactivate => ACTION_ACCOUNT_REACTIVATE,
+    }
 }
 
 /// Sanitize a user-supplied action string for safe HTML interpolation.
@@ -1091,6 +1104,42 @@ pub async fn account_wallet(
 
 // -- Passkey re-authentication ------------------------------------------------
 
+pub const ACCOUNT_PASSKEY_CEREMONY_PREFIX: &str = "account_passkey_";
+pub const ACCOUNT_PASSKEY_BINDING_TTL_SECS: u64 = 300;
+
+#[derive(Serialize, Deserialize)]
+struct AccountPasskeyBinding {
+    action: String,
+    device_id: Option<String>,
+}
+
+/// Bind `{ action, device_id }` to an `/account/passkey/start` `session_id`
+/// in Redis (TTL 300s) so a Tap 1 ceremony cannot be finished under a
+/// different action or device_id on Tap 2.
+pub async fn bind_passkey_ceremony(
+    db_client: &RedisClient,
+    session_id: &str,
+    raw_action: &str,
+    device_id: Option<&str>,
+) -> Result<(), CustomError> {
+    let action = parse_action(raw_action)?;
+    let binding = AccountPasskeyBinding {
+        action: canonical_action_str(action).to_string(),
+        device_id: device_id.filter(|d| !d.is_empty()).map(str::to_string),
+    };
+    let json = serde_json::to_string(&binding)
+        .map_err(|e| anyhow::anyhow!("serialize passkey binding: {e}"))?;
+    db_client
+        .put_ceremony_state(
+            Ceremony::AccountBinding,
+            session_id,
+            &json,
+            ACCOUNT_PASSKEY_BINDING_TTL_SECS,
+        )
+        .await?;
+    Ok(())
+}
+
 /// Result of `/account/passkey/finish`: either a prompt for a second assertion
 /// on an un-hinted unified-RP login (zero side effects), or a completed action.
 pub enum AccountPasskeyFinishOutcome {
@@ -1111,8 +1160,76 @@ pub async fn account_passkey_finish(
     synapse_client: Option<&SynapseClient>,
     server_name: Option<&str>,
 ) -> Result<AccountPasskeyFinishOutcome, CustomError> {
+    if !session_id.starts_with(ACCOUNT_PASSKEY_CEREMONY_PREFIX) {
+        return Err(CustomError::BadRequest(
+            "Invalid passkey session_id".to_string(),
+        ));
+    }
     let action = parse_action(&req.action)?;
+    let req_device_id = req.device_id.as_deref().filter(|d| !d.is_empty());
 
+    let binding_raw = db_client
+        .peek_ceremony_state(Ceremony::AccountBinding, session_id)
+        .await?
+        .ok_or_else(|| {
+            CustomError::BadRequest(
+                "No passkey challenge or ceremony binding found (expired or already used)"
+                    .to_string(),
+            )
+        })?;
+    let binding: AccountPasskeyBinding = serde_json::from_str(&binding_raw)
+        .map_err(|_| CustomError::BadRequest("Invalid passkey ceremony binding".to_string()))?;
+    if binding.action != canonical_action_str(action)
+        || binding.device_id.as_deref() != req_device_id
+    {
+        let _ = db_client
+            .take_ceremony_state(Ceremony::AccountBinding, session_id)
+            .await;
+        let _ = db_client
+            .take_ceremony_state(Ceremony::Challenge, session_id)
+            .await;
+        let _ = db_client
+            .take_ceremony_state(Ceremony::Unified, session_id)
+            .await;
+        return Err(CustomError::BadRequest(
+            "Passkey ceremony does not match requested action or device".to_string(),
+        ));
+    }
+
+    let result = account_passkey_finish_inner(
+        db_client,
+        session_id,
+        rp_dispatch,
+        hints,
+        action,
+        req,
+        synapse_client,
+        server_name,
+    )
+    .await;
+
+    match &result {
+        Ok(AccountPasskeyFinishOutcome::NeedSecondAssertion(_)) => {}
+        Ok(AccountPasskeyFinishOutcome::Done { .. }) | Err(_) => {
+            let _ = db_client
+                .take_ceremony_state(Ceremony::AccountBinding, session_id)
+                .await;
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn account_passkey_finish_inner(
+    db_client: &RedisClient,
+    session_id: &str,
+    rp_dispatch: &wa::RpDispatch,
+    hints: &[aqua_auth::DidHint],
+    action: Action,
+    req: AccountPasskeyFinishRequest,
+    synapse_client: Option<&SynapseClient>,
+    server_name: Option<&str>,
+) -> Result<AccountPasskeyFinishOutcome, CustomError> {
     let auth_response: webauthn_rs::prelude::PublicKeyCredential =
         serde_json::from_value(req.credential)
             .map_err(|e| CustomError::BadRequest(format!("Invalid credential: {}", e)))?;

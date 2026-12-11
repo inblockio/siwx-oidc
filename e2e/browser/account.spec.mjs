@@ -371,3 +371,159 @@ test('terminals (signed_out, deactivated, reset_unconfirmed) have zero dead ends
   await expect(page.locator('#btn-retry-reset')).toBeVisible();
   expect(await page.evaluate(() => document.body.dataset.uiPhase)).toBe('reset_unconfirmed');
 });
+
+test('browser Back onto cross_signing_reset renders confirm gate without auto-POST or re-sending authDone (Grok F1)', async ({ page }) => {
+  await mockReset();
+  await mockSeed(WALLET_MXID, 'SIWX_back_reset');
+  await injectWallet(page);
+
+  await page.addInitScript(() => {
+    window.__openerMessages = [];
+    window.opener = {
+      closed: false,
+      postMessage: (msg) => { window.__openerMessages.push(msg); },
+      focus: () => {},
+    };
+  });
+
+  await page.goto('/account?action=org.matrix.cross_signing_reset');
+  await page.click('#btn-wallet');
+  await expect(page.locator('#terminal-title')).toHaveText('Reset approved');
+  expect(await page.evaluate(() => window.__openerMessages)).toEqual(['authDone']);
+
+  // Navigate in-page to overview menu, then go Back onto cross_signing_reset.
+  await page.click('#acct-root-link');
+  await expect(page.locator('#auth-controls .menu-list')).toBeVisible();
+
+  let actionPosts = 0;
+  await page.route('**/account/action', async (route) => {
+    actionPosts += 1;
+    await route.continue();
+  });
+
+  await page.goBack();
+  await expect(page).toHaveURL(/action=org\.matrix\.cross_signing_reset/);
+  // Must render explicit confirm button instead of auto-POSTing or re-sending authDone.
+  await expect(page.locator('#btn-confirm')).toBeVisible();
+  await expect(page.locator('#btn-confirm')).toContainText('Reset encryption keys');
+  expect(actionPosts).toBe(0);
+  expect(await page.evaluate(() => window.__openerMessages)).toEqual(['authDone']);
+
+  // Explicit click on #btn-confirm DOES execute the reset.
+  await page.click('#btn-confirm');
+  await expect(page.locator('#terminal-section')).toBeVisible();
+  await expect(page.locator('#terminal-title')).toHaveText('Reset approved');
+  expect(actionPosts).toBe(1);
+  expect(await page.evaluate(() => window.__openerMessages)).toEqual(['authDone', 'authDone']);
+});
+
+test('sign-out from Menu then click #acct-root-link navigates cleanly back to Menu (Pro #4)', async ({ page }) => {
+  await mockReset();
+  await mockSeed(WALLET_MXID, 'SIWX_menu_so');
+  await injectWallet(page);
+
+  await page.goto('/account?action=org.matrix.profile');
+  await page.click('#btn-wallet');
+  await expect(page.locator('#result-section')).toContainText('Your account');
+
+  // Go to Menu via #acct-root-link while authed.
+  await page.click('#acct-root-link');
+  await expect(page.locator('#auth-controls .menu-list')).toBeVisible();
+  expect(await page.evaluate(() => document.body.dataset.uiView)).toBe('menu');
+
+  // Sign out from Menu -> #acct-root-link must NOT be dead.
+  await page.click('#btn-sign-out');
+  await expect(page.locator('#terminal-title')).toHaveText('Signed out');
+  expect(await page.evaluate(() => document.body.dataset.uiPhase)).toBe('signed_out');
+
+  await page.click('#acct-root-link');
+  await expect(page.locator('#auth-controls .menu-list')).toBeVisible();
+  expect(await page.evaluate(() => document.body.dataset.uiPhase)).toBe('menu');
+});
+
+test('reload after device_delete lands on Your sessions & stale device_view shows recovery buttons (Pro #5)', async ({ page }) => {
+  await mockReset();
+  await mockSeed(WALLET_MXID, 'SIWX_rel_a');
+  await mockSeed(WALLET_MXID, 'SIWX_rel_b');
+  await injectWallet(page);
+
+  await page.goto('/account?action=org.matrix.device_view&device_id=SIWX_rel_a');
+  await page.click('#btn-wallet');
+  await expect(page.locator('#result-section')).toContainText('SIWX_rel_a');
+
+  await page.click('#btn-device-signout-start');
+  await page.click('#btn-device-signout-confirm');
+  await expect(page.getByText('Session signed out')).toBeVisible();
+  await expect(page).toHaveURL(/action=org\.matrix\.devices_list/);
+
+  // Reloading from "Session signed out" lands cleanly on Your sessions, not stuck Loading...
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('#result-section')).toContainText('Your sessions (1)');
+  await expect(page.locator('.device-row')).toContainText('SIWX_rel_b');
+  await expect(page.locator('#status')).toBeHidden();
+
+  // Visiting a stale device_view while acct_session is live shows actionable recovery (not stuck Loading...).
+  await page.goto('/account?action=org.matrix.device_view&device_id=DOES_NOT_EXIST');
+  await expect(page.locator('#status')).toBeVisible();
+  await expect(page.locator('#status-text')).toContainText('not among your active sessions');
+  await expect(page.locator('#auto-hint')).toHaveCount(0);
+  await expect(page.locator('#auth-overview-wrap')).toBeVisible();
+  await expect(page.locator('#btn-auto-retry')).toBeVisible();
+  await page.locator('#auth-controls').getByRole('button', { name: 'Your sessions' }).click();
+  await expect(page.locator('#result-section')).toContainText('Your sessions (1)');
+  await expect(page.locator('.device-row')).toContainText('SIWX_rel_b');
+});
+
+test('device_delete busy-disables button on double-click & transient popstate error does not poison DELETED_DEVICE_IDS (Pro #6 / Grok F2)', async ({ page }) => {
+  await mockReset();
+  await mockSeed(WALLET_MXID, 'SIWX_busy_a', { last_seen_ts: Date.now() - 60_000 });
+  await mockSeed(WALLET_MXID, 'SIWX_busy_b', { last_seen_ts: Date.now() - 120_000 });
+  await injectWallet(page);
+
+  await page.goto('/account?action=org.matrix.device_view&device_id=SIWX_busy_a');
+  await page.click('#btn-wallet');
+  await expect(page.locator('#result-section')).toContainText('SIWX_busy_a');
+
+  await page.getByRole('button', { name: 'Back to your sessions' }).click();
+  await expect(page.locator('.device-row')).toHaveCount(2);
+
+  // Inject a transient 503 on device_view during Back navigation.
+  let failOnce = true;
+  await page.route('**/account/action', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (failOnce && body.action === 'org.matrix.device_view') {
+      failOnce = false;
+      await route.fulfill({ status: 503, body: 'Homeserver temporarily unavailable' });
+      return;
+    }
+    if (body.action === 'org.matrix.device_delete') {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    await route.continue();
+  });
+
+  // Pop back to SIWX_busy_a -> transient 503 must show status and NOT poison DELETED_DEVICE_IDS.
+  await page.goBack();
+  await expect(page.locator('#status')).toBeVisible();
+  await expect(page.locator('#status-text')).toContainText('Homeserver temporarily unavailable');
+
+  // Navigating back to devices_list and popping back again must still attempt device_view and succeed.
+  await page.goForward();
+  await expect(page.locator('.device-row')).toHaveCount(2);
+  await page.goBack();
+  await expect(page.locator('#result-section')).toContainText('SIWX_busy_a');
+
+  // Double-clicking Confirm sign out must fire only ONE device_delete POST.
+  let deletePosts = 0;
+  page.on('request', (req) => {
+    if (req.url().includes('/account/action') && req.method() === 'POST') {
+      const b = JSON.parse(req.postData() || '{}');
+      if (b.action === 'org.matrix.device_delete') deletePosts += 1;
+    }
+  });
+  await page.click('#btn-device-signout-start');
+  const confirmBtn = page.locator('#btn-device-signout-confirm');
+  await confirmBtn.evaluate((el) => { el.click(); el.click(); });
+  await expect(page.getByText('Session signed out')).toBeVisible();
+  expect(deletePosts).toBe(1);
+});

@@ -32,8 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-PINNED_TLA_VERSION = "v1.8.0"
-PINNED_TLA_SHA256 = "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+PINNED_TLA_VERSION = "v1.7.4"
+PINNED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TLA_DIR = REPO_ROOT / "spec" / "tla"
@@ -196,6 +196,21 @@ def make_work_root() -> Path:
     return p
 
 
+def parse_tlc_specte_flags(help_text: str) -> Tuple[bool, bool]:
+    return ("-noGenerateSpecTE" in help_text, "-teSpecOutDir" in help_text)
+
+
+def detect_tlc_specte_flags(jar: Path) -> Tuple[bool, bool]:
+    proc = subprocess.run(
+        ["java", "-cp", str(jar), "tlc2.TLC", "-h"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    return parse_tlc_specte_flags(proc.stdout)
+
+
 def run_tlc(
     jar: Path,
     module: str,
@@ -203,6 +218,7 @@ def run_tlc(
     description: str,
     work_root: Path,
     workers: int = 1,
+    specte_flags: Tuple[bool, bool] = (False, False),
 ) -> TlcResult:
     metadir = Path(tempfile.mkdtemp(prefix="tlc_", dir=work_root))
     t0 = time.monotonic()
@@ -218,15 +234,18 @@ def run_tlc(
             "-workers",
             str(workers),
             "-cleanup",
-            "-noGenerateSpecTE",
-            "-teSpecOutDir",
-            str(metadir),
+        ]
+        if specte_flags[0]:
+            cmd.append("-noGenerateSpecTE")
+        if specte_flags[1]:
+            cmd.extend(["-teSpecOutDir", str(metadir)])
+        cmd.extend([
             "-metadir",
             str(metadir),
             "-config",
             str(TLA_DIR / cfg),
             str(TLA_DIR / module),
-        ]
+        ])
         proc = subprocess.run(
             cmd,
             cwd=str(TLA_DIR),
@@ -480,6 +499,7 @@ def main() -> int:
     if not args.markers_only:
         assert jar is not None
         work_root = make_work_root()
+        specte_flags = detect_tlc_specte_flags(jar)
         total_t0 = time.monotonic()
         failed = False
 
@@ -503,7 +523,7 @@ def main() -> int:
             fut_map: Dict[Tuple[str, int], concurrent.futures.Future] = {}
             for kind, idx, module, cfg, desc in indexed_jobs:
                 fut_map[(kind, idx)] = pool.submit(
-                    run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg)
+                    run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg), specte_flags
                 )
 
             pos_futs = [fut_map[("pos", i)] for i in range(len(POSITIVE_MODELS))]

@@ -75,6 +75,18 @@ class TestCheckTlaLedger(unittest.TestCase):
             self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.36", "v1.165.0"), {})
             self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.35", "v1.166.0"), {})
 
+    def test_parse_tlc_specte_flags_handles_v174_and_v180(self) -> None:
+        self.assertEqual(
+            mod.parse_tlc_specte_flags("TLC [-cleanup] [-generateSpecTE] [-metadir path]"),
+            (False, False),
+        )
+        self.assertEqual(
+            mod.parse_tlc_specte_flags(
+                "TLC [-cleanup] [-noGenerateSpecTE] [-teSpecOutDir path] [-metadir path]"
+            ),
+            (True, True),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
