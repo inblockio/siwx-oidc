@@ -19,10 +19,10 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `MC_GrantDevice.cfg` | SM4 OAuth code, Lua grant rotation & SS4 device lifecycle | 61 | PASS |
 | `CryptoResetQR.tla` | `MC_CryptoResetQR.cfg` | SM3+SM5 Cross-signing, 4S tombstone, reset & QR linking | 130 | PASS |
 | `ClientWindow.tla` | `MC_ClientWindow.cfg` | SM6 Client modal stack, popup, OS overlays & busy timeout | 2040 | PASS |
-| `SessionDetails.tla` | `MC_SessionDetails.cfg` | SM7 /account session details, dual-RP passkey re-auth & navigation | 15655 | PASS |
+| `SessionDetails.tla` | `MC_SessionDetails.cfg` | SM7 /account session details, dual-RP passkey re-auth & navigation | 16540 | PASS |
 | `SystemFlow.tla` | `SystemFlow.cfg` | End-to-end synchronized composition & AlwaysRecoverable | 51 | PASS |
 
-## Negative-Control Bug Reproductions (LegacyMode = TRUE — All Must Fail)
+## Negative-Control Bug Reproductions (Fault-Injected — All Must Fail)
 
 | Module | Config | Expected Failure | Violated Invariant | Result |
 |---|---|---|---|---|
@@ -30,7 +30,8 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `Legacy_LiveNoDev.cfg` | Reproduces OS.live-nodev warn-only upsert_device failure | `NoGrantWithoutDevice` | PASS (reproduced) |
 | `CryptoResetQR.tla` | `Legacy_HalfReset.cfg` | Reproduces 2026-12-01 half-reset silent success / QR orphan / U3' / tombstone bugs | `CryptoInvariants` | PASS (reproduced) |
 | `ClientWindow.tla` | `Legacy_WindowWedge.cfg` | Reproduces stacked-modal occlusion and Phase.Busy timeout wedge | `WindowInvariants` | PASS (reproduced) |
-| `SessionDetails.tla` | `Legacy_AccountWrongRpId.cfg` | Reproduces 5bb8957 /account host-RP passkey & unguarded signalUnknownCredential | `UnifiedKeyReachableInTwoRp` | PASS (reproduced) |
+| `SessionDetails.tla` | `Legacy_AccountWrongRpId.cfg` | Reproduces 5bb8957 /account host-RP passkey locking out UnifiedOnly keys | `UnifiedKeyReachableInTwoRp` | PASS (reproduced) |
+| `SessionDetails.tla` | `Legacy_AccountPrunesUnifiedRp.cfg` | Reproduces unguarded signalUnknownCredential pruning Unified RP keys | `NoSignalUnknownOnUnifiedRp` | PASS (reproduced) |
 | `SystemFlow.tla` | `SystemFlow_LegacyBugRepro.cfg` | Reproduces cross-layer half-reset escape into shell & orphan QR device | `CrossLayerShellConsistent` | PASS (reproduced) |
 
 ## Reachability Proofs (LegacyMode = FALSE — Counterexample Proves Reachability)

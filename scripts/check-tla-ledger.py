@@ -80,8 +80,14 @@ NEGATIVE_CONTROLS: List[Tuple[str, str, List[str], str]] = [
     (
         "SessionDetails.tla",
         "Legacy_AccountWrongRpId.cfg",
-        ["UnifiedKeyReachableInTwoRp", "NoSignalUnknownOnUnifiedRp"],
-        "Reproduces 5bb8957 /account host-RP passkey & unguarded signalUnknownCredential",
+        ["UnifiedKeyReachableInTwoRp"],
+        "Reproduces 5bb8957 /account host-RP passkey locking out UnifiedOnly keys",
+    ),
+    (
+        "SessionDetails.tla",
+        "Legacy_AccountPrunesUnifiedRp.cfg",
+        ["NoSignalUnknownOnUnifiedRp"],
+        "Reproduces unguarded signalUnknownCredential pruning Unified RP keys",
     ),
     (
         "SystemFlow.tla",
@@ -212,6 +218,9 @@ def run_tlc(
             "-workers",
             str(workers),
             "-cleanup",
+            "-noGenerateSpecTE",
+            "-teSpecOutDir",
+            str(metadir),
             "-metadir",
             str(metadir),
             "-config",
@@ -356,7 +365,7 @@ def render_ledger(
     lines.extend(
         [
             "",
-            "## Negative-Control Bug Reproductions (LegacyMode = TRUE — All Must Fail)",
+            "## Negative-Control Bug Reproductions (Fault-Injected — All Must Fail)",
             "",
             "| Module | Config | Expected Failure | Violated Invariant | Result |",
             "|---|---|---|---|---|",
@@ -481,76 +490,72 @@ def main() -> int:
                 return min(4, max(2, (os.cpu_count() or 2) // 2))
             return 1
 
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
-                # Submit heaviest models first so they don't wait behind fast startup-bound jobs,
-                # while still collecting and printing results in canonical declaration order.
-                indexed_jobs = (
-                    [("pos", i, m, c, d) for i, (m, c, d) in enumerate(POSITIVE_MODELS)]
-                    + [("neg", i, m, c, d) for i, (m, c, _e, d) in enumerate(NEGATIVE_CONTROLS)]
-                    + [("reach", i, m, c, d) for i, (m, c, _e, d) in enumerate(REACHABILITY_PROOFS)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
+            # Submit heaviest models first so they don't wait behind fast startup-bound jobs,
+            # while still collecting and printing results in canonical declaration order.
+            indexed_jobs = (
+                [("pos", i, m, c, d) for i, (m, c, d) in enumerate(POSITIVE_MODELS)]
+                + [("neg", i, m, c, d) for i, (m, c, _e, d) in enumerate(NEGATIVE_CONTROLS)]
+                + [("reach", i, m, c, d) for i, (m, c, _e, d) in enumerate(REACHABILITY_PROOFS)]
+            )
+            indexed_jobs.sort(key=lambda j: 0 if j[3] in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg") else 1)
+
+            fut_map: Dict[Tuple[str, int], concurrent.futures.Future] = {}
+            for kind, idx, module, cfg, desc in indexed_jobs:
+                fut_map[(kind, idx)] = pool.submit(
+                    run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg)
                 )
-                indexed_jobs.sort(key=lambda j: 0 if j[3] in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg") else 1)
 
-                fut_map: Dict[Tuple[str, int], concurrent.futures.Future] = {}
-                for kind, idx, module, cfg, desc in indexed_jobs:
-                    fut_map[(kind, idx)] = pool.submit(
-                        run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg)
-                    )
+            pos_futs = [fut_map[("pos", i)] for i in range(len(POSITIVE_MODELS))]
+            neg_futs = [
+                (fut_map[("neg", i)], expected_invs)
+                for i, (_m, _c, expected_invs, _d) in enumerate(NEGATIVE_CONTROLS)
+            ]
+            reach_futs = [
+                (fut_map[("reach", i)], expected_invs)
+                for i, (_m, _c, expected_invs, _d) in enumerate(REACHABILITY_PROOFS)
+            ]
 
-                pos_futs = [fut_map[("pos", i)] for i in range(len(POSITIVE_MODELS))]
-                neg_futs = [
-                    (fut_map[("neg", i)], expected_invs)
-                    for i, (_m, _c, expected_invs, _d) in enumerate(NEGATIVE_CONTROLS)
-                ]
-                reach_futs = [
-                    (fut_map[("reach", i)], expected_invs)
-                    for i, (_m, _c, expected_invs, _d) in enumerate(REACHABILITY_PROOFS)
-                ]
+            print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
+            for fut in pos_futs:
+                res = fut.result()
+                pos_results.append(res)
+                status = "PASS" if res.returncode == 0 else "FAIL"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): {res.distinct_states} distinct states "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if res.returncode != 0:
+                    failed = True
+                    print(res.output, file=sys.stderr)
 
-                print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
-                for fut in pos_futs:
-                    res = fut.result()
-                    pos_results.append(res)
-                    status = "PASS" if res.returncode == 0 else "FAIL"
-                    print(
-                        f"  [{status}] {res.module} ({res.cfg}): {res.distinct_states} distinct states "
-                        f"in {res.elapsed_s:.2f}s"
-                    )
-                    if res.returncode != 0:
-                        failed = True
-                        print(res.output, file=sys.stderr)
+            print("=== TLC Negative Controls (fault-injected — must fail) ===")
+            for fut, expected_invs in neg_futs:
+                res = fut.result()
+                neg_results.append((res, expected_invs))
+                ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): violated={res.violated_invariant} "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if not ok:
+                    failed = True
+                    print(res.output, file=sys.stderr)
 
-                print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
-                for fut, expected_invs in neg_futs:
-                    res = fut.result()
-                    neg_results.append((res, expected_invs))
-                    ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
-                    status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
-                    print(
-                        f"  [{status}] {res.module} ({res.cfg}): violated={res.violated_invariant} "
-                        f"in {res.elapsed_s:.2f}s"
-                    )
-                    if not ok:
-                        failed = True
-                        print(res.output, file=sys.stderr)
-
-                print("=== TLC Reachability Proofs (LegacyMode = FALSE — must witness target) ===")
-                for fut, expected_invs in reach_futs:
-                    res = fut.result()
-                    reach_results.append((res, expected_invs))
-                    ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
-                    status = "PASS (reachable)" if ok else "FAIL (target unreachable)"
-                    print(
-                        f"  [{status}] {res.module} ({res.cfg}): witnessed={res.violated_invariant} "
-                        f"in {res.elapsed_s:.2f}s"
-                    )
-                    if not ok:
-                        failed = True
-                        print(res.output, file=sys.stderr)
-        finally:
-            for ttrace in TLA_DIR.glob("*_TTrace_*"):
-                ttrace.unlink(missing_ok=True)
+            print("=== TLC Reachability Proofs (LegacyMode = FALSE — must witness target) ===")
+            for fut, expected_invs in reach_futs:
+                res = fut.result()
+                reach_results.append((res, expected_invs))
+                ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                status = "PASS (reachable)" if ok else "FAIL (target unreachable)"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): witnessed={res.violated_invariant} "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if not ok:
+                    failed = True
+                    print(res.output, file=sys.stderr)
 
         total_elapsed = time.monotonic() - total_t0
         print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")

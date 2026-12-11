@@ -5,23 +5,24 @@
 \* and current/other device deletion with strict teardown & valid acct_session.
 \*
 \* LegacyMode = TRUE reproduces 5bb8957:
-\*   1. Default passkey re-auth in TwoRp mode forces ceremonyRp = "Legacy"
-\*      instead of "Unified", locking out UnifiedOnly passkeys
-\*      (violates UnifiedKeyReachableInTwoRp).
-\*   2. Client hostname guard (signalGuard) is disabled, allowing
-\*      signalUnknownCredential to prune Unified RP keys if a Unified ceremony
-\*      runs (violates NoSignalUnknownOnUnifiedRp).
+\*   Default passkey re-auth in TwoRp mode forces ceremonyRp = "Legacy"
+\*   instead of "Unified", locking out UnifiedOnly passkeys
+\*   (violates UnifiedKeyReachableInTwoRp).
+\*
+\* SignalGuardEnabled = FALSE disables the client hostname guard
+\*   (`rp_id === window.location.hostname`), allowing signalUnknownCredential
+\*   to prune Unified RP keys on any unknown-credential error during a Unified
+\*   ceremony (violates NoSignalUnknownOnUnifiedRp).
 
 EXTENDS Naturals, Sequences, FiniteSets, Types
 
-CONSTANT
+CONSTANTS
     \* @type: Bool;
-    LegacyMode
+    LegacyMode,
+    \* @type: Bool;
+    SignalGuardEnabled
 
 MAX_HISTORY == 3
-
-\* Client-side hostname guard (`rp_id === window.location.hostname`) for signalUnknownCredential
-signalGuard == ~LegacyMode
 
 VARIABLES
     \* @type: Str;
@@ -234,17 +235,19 @@ PasskeyStep1NeedSecondAssertion ==
                    currentDevAlive, otherDevAlive, currentDevMarked, otherDevMarked,
                    deleteConfirmed, targetDev, tabMode, expireBudget>>
 
-\* signalUnknownCredential is ONLY permitted when ceremonyRp = "Legacy" (host RP);
-\* calling it when ceremonyRp = "Unified" without signalGuard prunes Unified RP keys.
+\* An unknown-credential / mismatch error can happen on any Step1Pending ceremony
+\* (including a Unified ceremony with userKeyRp \in {"UnifiedOnly", "Both"} when a
+\* stale/unregistered credential is presented). signalUnknownCredential is ONLY
+\* permitted when ceremonyRp = "Legacy" (host RP); calling it when
+\* ceremonyRp = "Unified" without SignalGuardEnabled prunes Unified RP keys.
 PasskeyStep1MismatchOrUnknown ==
     /\ acctView = "ReauthGate"
     /\ reauthPhase = "Step1Pending"
-    /\ ~KeyMatchesCeremony(rpConfig, userKeyRp, ceremonyRp)
     /\ reauthPhase' = "Failed"
     /\ gestureParked' = FALSE
     /\ secondAssertionClicked' = FALSE
     /\ usedSecondAssertion' = FALSE
-    /\ prunedUnifiedRp' = IF ceremonyRp = "Unified" /\ ~signalGuard
+    /\ prunedUnifiedRp' = IF ceremonyRp = "Unified" /\ ~SignalGuardEnabled
                           THEN TRUE
                           ELSE prunedUnifiedRp
     /\ UNCHANGED <<rpConfig, userKeyRp, ceremonyRp, ceremonyMode,
