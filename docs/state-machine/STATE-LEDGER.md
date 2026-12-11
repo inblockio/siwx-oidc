@@ -43,7 +43,7 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 ## Coverage Summary
 
-- **OWNED (`siwx-oidc`):** 0/39 states with `mode="asserted"` test markers
+- **OWNED (`siwx-oidc`):** 39/39 states with `mode="asserted"` test markers
 - **OBSERVED (`Element Web` / `Synapse` boundary):** 11/11 states with `mode="asserted"` E2E markers
 - **OUT (explicitly accepted gaps):** 3/3 documented in `spec/tla/accepted_gaps.json`
 
@@ -51,45 +51,45 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 | State ID | Ownership | Marker Status | Suites / Evidence |
 |---|---|---|---|
-| `OWNED_AUTH_IDLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_DONE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_ERASED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_PASSKEY_UNIFIED_START` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_PASSKEY_LEGACY_FALLBACK` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_MENU` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_PROFILE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEVICES_LIST` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEVICE_VIEW` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEVICE_DELETE_CONFIRM` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_DEVICE_DELETED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_SIGNED_OUT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_ACCT_SESSION_EXPIRED_401` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_ACTIVE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `unwatched` | pending test instrumentation |
-| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `unwatched` | pending test instrumentation |
+| `OWNED_AUTH_IDLE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_WALLET_SIGNED` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_PASSKEY_STEP1` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_NEED_SECOND_ASSERTION` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_NEW_USER_GATE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_IN_PROGRESS` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_DONE` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT` | `OWNED` | `asserted` | `rust:webauthn` |
+| `OWNED_AUTH_SESSION_EXPIRED_REDIRECT` | `OWNED` | `asserted` | `js:loginReducer` |
+| `OWNED_AUTH_REFUSED_DEACTIVATED` | `OWNED` | `asserted` | `rust:webauthn` |
+| `OWNED_AUTH_REFUSED_DELETED_DEVICE` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_AUTH_UPSERT_UNAVAILABLE` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_AUTH_CODE_ISSUED` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_ACCT_REAUTH_GATE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SESSION_ACTIVE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_OPENER_NOTIFIED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_MANUAL_RETRY` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEACTIVATED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_ERASED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_UNIFIED_START` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_LEGACY_FALLBACK` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_MENU` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PROFILE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICES_LIST` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_VIEW` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_DELETE_CONFIRM` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_DELETED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SIGNED_OUT` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SESSION_EXPIRED_401` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `asserted` | `rust:oidc` |
+| `OWNED_GRANT_ACTIVE` | `OWNED` | `asserted` | `rust:grant` |
+| `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `asserted` | `rust:grant` |
+| `OWNED_GRANT_REUSE_DETECTED` | `OWNED` | `asserted` | `rust:grant_reuse` |
+| `OWNED_GRANT_REVOKED_DEVICE_DELETED` | `OWNED` | `asserted` | `rust:compat` |
+| `OWNED_GRANT_REDIS_FAULT_503` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_DEVICE_CODE_PENDING_HINT` | `OWNED` | `asserted` | `rust:device_auth` |
+| `OWNED_DEVICE_CODE_WRONG_ACCOUNT` | `OWNED` | `asserted` | `rust:device_auth` |
 | `OBS_CRYPTO_CONSISTENT` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OBS_CRYPTO_FIRST_DEVICE_SETUP` | `OBSERVED` | `asserted` | `ew:pr133-reset-popup` |
 | `OBS_CRYPTO_TOMBSTONE_RECOVERED` | `OBSERVED` | `asserted` | `ew:journey-reset-after-no-recovery` |

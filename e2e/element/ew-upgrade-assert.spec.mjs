@@ -246,6 +246,10 @@ test('EW-UA8: candidate: the Sessions manager signs out the second device', asyn
     await signOut.or(reauth).first().waitFor({ timeout: 30_000 });
     if (!(await signOut.isVisible().catch(() => false))) await reauth.click();
     await signOut.click({ timeout: 60_000 });
+    const confirmSignOut = acct.locator('#btn-device-signout-confirm, button:has-text("Confirm sign out")').first();
+    if (await confirmSignOut.isVisible({ timeout: 3_000 }).catch(() => false)) {
+      await confirmSignOut.click({ timeout: 60_000 });
+    }
     await expect(acct.locator('body'), 'the account page did not confirm the sign-out').toContainText(
       /session signed out/i,
       { timeout: 30_000 },

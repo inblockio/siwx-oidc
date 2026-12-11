@@ -1454,12 +1454,17 @@ async fn account_page_handler(
             .map(|s| s.csrf),
         None => None,
     };
-    account::account_page_with_rp(
+    let return_origins = state
+        .config
+        .validated_account_return_origins()
+        .unwrap_or_default();
+    account::account_page_with_options(
         query,
         state.config.base_url.as_str(),
         csrf.as_deref(),
         &legal_footer(&state.config),
         state.rp_dispatch.unified.is_some(),
+        &return_origins,
     )
 }
 
@@ -1558,6 +1563,11 @@ async fn account_sign_out_handler(
         }
     }
     info!("account page sign-out");
+    siwx_oidc::state::emit_state_marker(
+        siwx_oidc::state::CanonicalState::OwnedAcctSignedOut,
+        "rust:account",
+        siwx_oidc::state::MarkerMode::Asserted,
+    );
     Ok((headers, Json(serde_json::json!({ "signed_out": true }))))
 }
 
@@ -1876,6 +1886,11 @@ pub async fn main() {
     // SS4: flag 1 requires flag 2; a refused combination exits here, before anything binds.
     config
         .check_session_end_flags()
+        .unwrap_or_else(|e| panic!("FATAL: {e}"));
+
+    // Grok D4: refuse invalid/wildcard/non-https account_return_origins before binding.
+    config
+        .validated_account_return_origins()
         .unwrap_or_else(|e| panic!("FATAL: {e}"));
 
     let grant_lifetime = config
@@ -3848,6 +3863,8 @@ mod account_passkey_two_rp_tests {
 
     async fn serve_account_passkey(state: AppState) -> String {
         let app = Router::new()
+            .route("/account", get(account_page_handler))
+            .route("/account/sign_out", post(account_sign_out_handler))
             .route(
                 "/account/passkey/start",
                 post(account_passkey_start_handler),
@@ -4304,6 +4321,61 @@ mod account_passkey_two_rp_tests {
 
         redis.del_raw(&guest_key).await.ok();
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn account_sign_out_clears_sessions_and_page_exposes_return_origins() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let mut st = two_rp_state(redis.clone());
+        st.config.account_return_origins = vec!["https://element.example.org".to_string()];
+        let base = serve_account_passkey(st).await;
+        let client = reqwest::Client::new();
+
+        // GET /account renders validated return origins and two-RP UI.
+        let html = client
+            .get(format!("{base}/account?action=org.matrix.profile"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("data-return-origins=\"[&quot;https://element.example.org&quot;]\""));
+        assert!(html.contains("id=\"acct-header\""));
+
+        // POST /account/sign_out ends both acct_session and siwx_user.
+        let did = "did:pkh:eip155:1:0xSIGNOUTTEST";
+        let (acct_tok, _csrf) = account::create_account_session(&redis, did).await.unwrap();
+        let user_tok = redis.create_user_session(did).await.unwrap();
+        let resp = client
+            .post(format!("{base}/account/sign_out"))
+            .header(
+                header::COOKIE,
+                format!("acct_session={acct_tok}; siwx_user={user_tok}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(cookies
+            .iter()
+            .any(|c| c.starts_with("acct_session=;") && c.contains("Max-Age=0")));
+        assert!(cookies
+            .iter()
+            .any(|c| c.starts_with("siwx_user=;") && c.contains("Max-Age=0")));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["signed_out"], true);
+        assert!(account::lookup_account_session(&redis, &acct_tok)
+            .await
+            .is_none());
     }
 }
 

@@ -346,9 +346,9 @@ fn sanitize_action(raw: &str) -> String {
 /// sessions". Escaping the five HTML metacharacters keeps the attribute injection
 /// -safe while the browser hands the id back verbatim via `dataset.deviceId`. A
 /// length cap bounds pathological input.
-fn escape_device_id_attr(raw: &str) -> String {
+fn escape_html_attr_inner(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len());
-    for c in raw.chars().take(255) {
+    for c in raw.chars().take(max_chars) {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -359,6 +359,14 @@ fn escape_device_id_attr(raw: &str) -> String {
         }
     }
     out
+}
+
+fn escape_device_id_attr(raw: &str) -> String {
+    escape_html_attr_inner(raw, 255)
+}
+
+fn escape_html_attr(raw: &str) -> String {
+    escape_html_attr_inner(raw, usize::MAX)
 }
 
 // -- Action prerequisites -----------------------------------------------------
@@ -667,6 +675,11 @@ async fn execute_action(
         }
         Action::Profile => {
             let server = require_server_name(server_name)?;
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctProfile,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
             Ok(ActionOutcome::Profile {
                 did: did.to_string(),
                 user_id: format!("@{localpart}:{server}"),
@@ -682,6 +695,11 @@ async fn execute_action(
                     warn!(error = %e, "list_devices failed during account action");
                     CustomError::BadRequest(format!("Failed to list devices: {e}"))
                 })?;
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctDevicesList,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
             Ok(ActionOutcome::Devices { devices })
         }
         Action::DeviceView => {
@@ -703,6 +721,11 @@ async fn execute_action(
                         "That device is not among your active sessions".to_string(),
                     )
                 })?;
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctDeviceView,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
             Ok(ActionOutcome::Device { device })
         }
         Action::DeviceDelete => {
@@ -742,6 +765,11 @@ async fn execute_action(
                     CustomError::ServiceUnavailable(STRICT_TEARDOWN_RETRY_MSG.to_string())
                 })?;
                 info!(did = %did, device_id = %device_id, revoked = revoked as u64, "device signed out via account management (strict)");
+                siwx_oidc::state::emit_state_marker(
+                    siwx_oidc::state::CanonicalState::OwnedAcctDeviceDeleted,
+                    "rust:account",
+                    siwx_oidc::state::MarkerMode::Asserted,
+                );
                 return Ok(ActionOutcome::Deleted {
                     device_id: device_id.to_string(),
                 });
@@ -773,6 +801,11 @@ async fn execute_action(
                     0
                 });
             info!(did = %did, device_id = %device_id, revoked = revoked as u64, "device signed out via account management");
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctDeviceDeleted,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
             Ok(ActionOutcome::Deleted {
                 device_id: device_id.to_string(),
             })
@@ -1168,17 +1201,41 @@ pub async fn account_action(
 ) -> Result<AccountActionResponse, CustomError> {
     let action = parse_action(&req.action)?;
 
-    let token =
-        session_token.ok_or_else(|| CustomError::Unauthorized("No account session".to_string()))?;
-    let session = lookup_account_session(db_client, token)
-        .await
-        .ok_or_else(|| CustomError::Unauthorized("Account session expired".to_string()))?;
+    let token = match session_token {
+        Some(t) => t,
+        None => {
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctSessionExpired401,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
+            return Err(CustomError::Unauthorized("No account session".to_string()));
+        }
+    };
+    let session = match lookup_account_session(db_client, token).await {
+        Some(s) => s,
+        None => {
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctSessionExpired401,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
+            return Err(CustomError::Unauthorized(
+                "Account session expired".to_string(),
+            ));
+        }
+    };
 
     // CSRF: the page must echo the session's token (defence in depth over
     // SameSite=Strict). Compared in constant time — `constant_time_eq` checks
     // equal length first then `ct_eq`s the bytes, so it does not short-circuit
     // on the first differing byte. A mismatch (or absent token) is unauthorized.
     if !constant_time_eq(req.csrf.as_deref().unwrap_or(""), session.csrf.as_str()) {
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctSessionExpired401,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
         return Err(CustomError::Unauthorized("CSRF token mismatch".to_string()));
     }
 
@@ -1202,9 +1259,9 @@ pub async fn account_action(
 
 // -- Account management page --------------------------------------------------
 
-/// Wallet sign-in button. `{disabled}` is either `""` or `" disabled"` so the
+/// Wallet sign-in button (secondary). `{disabled}` is either `""` or `" disabled"` so the
 /// deactivate confirmation gate can render it disabled until the user confirms.
-const WALLET_BUTTON_HTML: &str = r##"<button class="btn btn-primary" id="btn-wallet" onclick="authWallet()"{disabled}>
+const WALLET_BUTTON_HTML: &str = r##"<button class="btn btn-secondary" id="btn-wallet" onclick="authWallet()"{disabled}>
           <svg xmlns="http://www.w3.org/2000/svg" clip-rule="evenodd" fill-rule="evenodd" viewBox="170 30 220 350" class="btn-icon eth-icon">
             <g fill-rule="nonzero" transform="matrix(.781253 0 0 .781253 180 37.1453)">
               <path d="m127.961 0-2.795 9.5v275.668l2.795 2.79 127.962-75.638z" fill="#343434"/>
@@ -1218,27 +1275,27 @@ const WALLET_BUTTON_HTML: &str = r##"<button class="btn btn-primary" id="btn-wal
           <span>Sign with wallet</span>
         </button>"##;
 
-/// `or` divider between the wallet and passkey buttons.
+/// `or` divider between the passkey and wallet buttons.
 const BUTTON_DIVIDER_HTML: &str = r##"<div class="divider">
           <div class="divider-line"></div>
           <span class="divider-text">or</span>
           <div class="divider-line"></div>
         </div>"##;
 
-/// Passkey sign-in button. `{disabled}` works as for [`WALLET_BUTTON_HTML`].
-const PASSKEY_BUTTON_HTML: &str = r##"<button class="btn btn-secondary" id="btn-passkey" onclick="authPasskey()"{disabled}>
+/// Passkey sign-in button (primary). `{disabled}` works as for [`WALLET_BUTTON_HTML`].
+const PASSKEY_BUTTON_HTML: &str = r##"<button class="btn btn-primary" id="btn-passkey" onclick="authPasskey()"{disabled}>
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="btn-icon">
             <path fill-rule="evenodd" d="M15.75 1.5a6.75 6.75 0 0 0-6.651 7.906c.067.39-.032.717-.221.906l-6.5 6.499a3 3 0 0 0-.878 2.121v2.818c0 .414.336.75.75.75H6a.75.75 0 0 0 .75-.75v-1.5h1.5A.75.75 0 0 0 9 19.5V18h1.5a.75.75 0 0 0 .53-.22l2.658-2.658c.19-.189.517-.288.906-.22A6.75 6.75 0 1 0 15.75 1.5Zm0 3a.75.75 0 0 0 0 1.5A2.25 2.25 0 0 1 18 8.25a.75.75 0 0 0 1.5 0 3.75 3.75 0 0 0-3.75-3.75Z" clip-rule="evenodd"/>
           </svg>
           <span>Sign with passkey</span>
         </button>"##;
 
-/// Legacy-RP passkey fallback button (only rendered in two-RP mode).
-const PASSKEY_LEGACY_BUTTON_HTML: &str = r##"<button class="btn btn-secondary" id="btn-passkey-legacy" onclick="authPasskey(false, true)"{disabled} style="margin-top:8px;">
-          <span>Sign in with a passkey linked to a wallet</span>
-        </button>"##;
+/// Legacy-RP passkey fallback link (only rendered in two-RP mode).
+const PASSKEY_LEGACY_BUTTON_HTML: &str = r##"<div id="passkey-legacy-wrap" class="passkey-legacy-wrap">
+          <button type="button" class="btn-link" id="btn-passkey-legacy" onclick="authPasskey(false, true)"{disabled}>Use a passkey linked to a wallet</button>
+        </div>"##;
 
-/// The wallet + passkey re-auth buttons, optionally rendered `disabled` (used by
+/// The passkey + wallet re-auth buttons, optionally rendered `disabled` (used by
 /// the danger confirmation gates, which enable them once their box is checked).
 fn auth_buttons_html(disabled: bool, two_rp: bool) -> String {
     let attr = if disabled { " disabled" } else { "" };
@@ -1252,21 +1309,23 @@ fn auth_buttons_html(disabled: bool, two_rp: bool) -> String {
     };
     // `passkey-scope` is populated by the page JS (renderPasskeyScope) once the
     // /account/passkey/start response reveals whether the picker is identity-scoped.
-    // `passkey-second-assertion` holds the Safari-safe click-to-continue button
+    // `passkey-second-step` holds the Safari-safe click-to-continue button
     // shown when a two-RP passkey needs a second assertion.
-    format!(
-        "{wallet}\n\n        {divider}\n\n        {passkey}{legacy}\n\n        {scope}\n\n        {second}",
-        wallet = WALLET_BUTTON_HTML.replace("{disabled}", attr),
-        divider = BUTTON_DIVIDER_HTML,
-        passkey = PASSKEY_BUTTON_HTML.replace("{disabled}", attr),
-        legacy = legacy,
-        scope = r#"<p id="passkey-scope" class="hidden" style="font-size:13px;opacity:0.75;margin-top:10px;text-align:center;"></p>"#,
-        second = r##"<div id="passkey-second-assertion" class="hidden" style="margin-top:12px;text-align:center;">
-          <p style="font-size:13px;opacity:0.8;margin-bottom:8px;">Confirm your passkey to finish authenticating.</p>
-          <button type="button" class="btn btn-primary" id="btn-passkey-continue">
-            <span>Continue with passkey</span>
+    let second_step = r##"<div id="passkey-second-step" class="passkey-second-step hidden">
+          <p class="passkey-second-hint">Tap Continue to confirm your passkey.</p>
+          <button type="button" class="btn btn-primary" id="btn-passkey-continue"{disabled}>
+            <span>Continue</span>
           </button>
-        </div>"##,
+        </div>"##
+        .replace("{disabled}", attr);
+    format!(
+        "{passkey}\n\n        {second}\n\n        {scope}{legacy}\n\n        {divider}\n\n        {wallet}",
+        passkey = PASSKEY_BUTTON_HTML.replace("{disabled}", attr),
+        second = second_step,
+        scope = r#"<p id="passkey-scope" class="passkey-scope hidden"></p>"#,
+        legacy = legacy,
+        divider = BUTTON_DIVIDER_HTML,
+        wallet = WALLET_BUTTON_HTML.replace("{disabled}", attr),
     )
 }
 
@@ -1422,7 +1481,14 @@ fn auth_section_html_with_rp(
             "I understand my account and all its data will be permanently erased",
             "Erase my account",
         ),
-        Some(Action::DeviceDelete) => authed_confirm_button_html("Sign out this device", true, false),
+        Some(Action::DeviceDelete) => {
+            siwx_oidc::state::emit_state_marker(
+                siwx_oidc::state::CanonicalState::OwnedAcctDeviceDeleteConfirm,
+                "rust:account",
+                siwx_oidc::state::MarkerMode::Asserted,
+            );
+            authed_confirm_button_html("Sign out this device", true, false)
+        }
         // Read actions + benign actions: the page JS auto-runs them on load.
         _ => r##"<p class="subtitle" id="auto-hint">Loading…</p>"##.to_string(),
     }
@@ -1459,6 +1525,19 @@ pub fn account_page_with_rp(
     legal_footer: &str,
     two_rp: bool,
 ) -> Html<String> {
+    account_page_with_options(query, base_url, authed_csrf, legal_footer, two_rp, &[])
+}
+
+/// Render the account page with explicit two-RP toggle (`two_rp`) and validated
+/// return-origin allowlist (`return_origins`, from `SIWXOIDC_ACCOUNT_RETURN_ORIGINS`).
+pub fn account_page_with_options(
+    query: AccountPageQuery,
+    base_url: &str,
+    authed_csrf: Option<&str>,
+    legal_footer: &str,
+    two_rp: bool,
+    return_origins: &[String],
+) -> Html<String> {
     let action = query
         .action
         .as_deref()
@@ -1470,10 +1549,19 @@ pub fn account_page_with_rp(
         .map(escape_device_id_attr)
         .unwrap_or_default();
     let base = base_url.trim_end_matches('/');
+    let canonical = canonical_action(&action);
+
+    if action.is_empty() {
+        siwx_oidc::state::emit_state_marker(
+            siwx_oidc::state::CanonicalState::OwnedAcctMenu,
+            "rust:account",
+            siwx_oidc::state::MarkerMode::Asserted,
+        );
+    }
 
     // Title/subtitle keyed on the canonical action so session_* aliases render
     // identically to their device_* form.
-    let (title, subtitle) = match canonical_action(&action) {
+    let (title, subtitle) = match canonical {
         Some(Action::CrossSigningReset) => (
             "Reset encryption keys",
             "Authenticate to confirm resetting your cross-signing keys. \
@@ -1501,17 +1589,36 @@ pub fn account_page_with_rp(
         None => ("Account action", "Authenticate to continue."),
     };
 
+    let initial_view = match canonical {
+        Some(Action::CrossSigningReset) => "cross_signing_reset",
+        Some(Action::Profile) => "profile",
+        Some(Action::DevicesList) => "devices_list",
+        Some(Action::DeviceView) => "device_view",
+        Some(Action::DeviceDelete) => "device_delete",
+        Some(Action::AccountDeactivate) => "account_deactivate",
+        Some(Action::AccountErase) => "account_erase",
+        Some(Action::Reactivate) => "reactivate",
+        None if action.is_empty() => "menu",
+        None => "unknown",
+    };
+
     // Body of #auth-section depends on the action AND whether a session is live:
     // menu (empty), re-auth buttons / danger gate (unauthenticated), or a
     // single-click confirm / auto-run (authenticated).
     let authenticated = authed_csrf.is_some();
-    let auth_section = auth_section_html_with_rp(
-        canonical_action(&action),
-        action.is_empty(),
-        base,
-        authenticated,
-        two_rp,
+    let initial_phase = if authenticated {
+        "session_active"
+    } else if action.is_empty() {
+        "menu"
+    } else {
+        "reauth_gate"
+    };
+    let auth_section =
+        auth_section_html_with_rp(canonical, action.is_empty(), base, authenticated, two_rp);
+    let return_origins_attr = escape_html_attr(
+        &serde_json::to_string(return_origins).unwrap_or_else(|_| "[]".to_string()),
     );
+    let csrf_attr = escape_html_attr(authed_csrf.unwrap_or(""));
 
     let html = format!(
         r##"<!DOCTYPE html>
@@ -1521,16 +1628,26 @@ pub fn account_page_with_rp(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{page_title}</title>
 <link rel="icon" type="image/png" href="/favicon.png">
-<link href="https://api.fontshare.com/css?f[]=satoshi@300,400,500,700,900&display=swap" rel="stylesheet">
 <style>{css}</style>
 </head>
-<body data-action="{action}" data-base="{base}" data-device-id="{device_id}" data-authenticated="{authenticated}" data-csrf="{csrf}" data-two-rp="{two_rp}">
+<body data-action="{action}" data-base="{base}" data-device-id="{device_id}" data-authenticated="{authenticated}" data-csrf="{csrf}" data-two-rp="{two_rp}" data-return-origins="{return_origins}" data-ui-phase="{initial_phase}" data-ui-view="{initial_view}">
 <div class="login-page">
   <div class="ambient-glow"></div>
-  <div class="login-card">
+  <main class="login-card">
     <div class="card-inner">
-      <div class="logo-area">
-        <img src="/img/inblockio-logo.png" alt="inblock.io" class="logo logo-single">
+      <header id="acct-header" class="acct-header">
+        <a id="acct-root-link" class="acct-brand" href="{base}/account">
+          <img src="/img/inblockio-logo.png" alt="inblock.io" class="logo-sm">
+          <span class="acct-brand-name">Account</span>
+        </a>
+        <button type="button" class="btn-ghost-sm hidden" id="btn-sign-out" title="Sign out of account management in this browser" onclick="signOut()">Sign out</button>
+      </header>
+
+      <div id="status" class="error-msg hidden" role="alert" aria-live="assertive">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="error-icon">
+          <path fill-rule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clip-rule="evenodd"/>
+        </svg>
+        <span id="status-text"></span>
       </div>
 
       <div id="auth-section" class="auth-section">
@@ -1539,33 +1656,27 @@ pub fn account_page_with_rp(
             <path fill-rule="evenodd" d="M12 1.5a5.25 5.25 0 0 0-5.25 5.25v3a3 3 0 0 0-3 3v6.75a3 3 0 0 0 3 3h10.5a3 3 0 0 0 3-3v-6.75a3 3 0 0 0-3-3v-3c0-2.9-2.35-5.25-5.25-5.25Zm3.75 8.25v-3a3.75 3.75 0 1 0-7.5 0v3h7.5Z" clip-rule="evenodd"/>
           </svg>
         </div>
-        <h1 class="title">{title}</h1>
-        <p class="subtitle">{subtitle}</p>
+        <h1 class="title" id="auth-title" tabindex="-1">{title}</h1>
+        <p class="subtitle" id="auth-subtitle">{subtitle}</p>
 
-        {auth_section}
+        <div id="auth-controls" class="auth-controls">
+          {auth_section}
+        </div>
+        <p id="auth-overview-wrap" class="overview-link-wrap hidden"><a id="auth-overview-link" class="btn-link-muted" href="{base}/account">&larr; All account settings</a></p>
       </div>
 
       <div id="terminal-section" class="auth-section hidden">
         <div class="success-badge" id="terminal-badge"></div>
-        <h1 class="title" id="terminal-title"></h1>
+        <h1 class="title" id="terminal-title" tabindex="-1"></h1>
         <p class="subtitle" id="terminal-subtitle">You can close this page.</p>
-        <div id="terminal-actions"></div>
+        <div id="terminal-actions" class="terminal-actions"></div>
       </div>
 
       <div id="result-section" class="result-section hidden"></div>
 
-      <button class="btn btn-secondary hidden" id="btn-sign-out" onclick="signOut()">Sign out</button>
-
-      <div id="status" class="error-msg hidden">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="error-icon">
-          <path fill-rule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clip-rule="evenodd"/>
-        </svg>
-        <span id="status-text"></span>
-      </div>
-
       {legal_footer}
     </div>
-  </div>
+  </main>
 </div>
 <script>{js}</script>
 </body>
@@ -1580,845 +1691,19 @@ pub fn account_page_with_rp(
         base = base,
         device_id = device_id,
         authenticated = authenticated,
-        csrf = authed_csrf.unwrap_or(""),
+        csrf = csrf_attr,
         two_rp = two_rp,
+        return_origins = return_origins_attr,
+        initial_phase = initial_phase,
+        initial_view = initial_view,
         auth_section = auth_section,
     );
     Html(html)
 }
 
-pub(crate) const ACCOUNT_PAGE_CSS: &str = r##"
-:root {
-  --bg: #f5f5f5;
-  --card-bg: #ffffff;
-  --text: #1a1a1a;
-  --text-dim: rgba(0,0,0,0.4);
-  --text-mute: rgba(0,0,0,0.3);
-  --border: rgba(0,0,0,0.06);
-  --border-strong: rgba(0,0,0,0.12);
-  --accent: #E8611A;
-  --accent-strong: #EF5402;
-  --accent-deep: #D4570F;
-  --danger: #dc2626;
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  min-height: 100%;
-  background: var(--bg);
-  overflow-x: hidden;
-  font-family: 'Satoshi', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  color: var(--text);
-}
-.hidden { display: none !important; }
-.login-page {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 100vh;
-  padding: 24px;
-  animation: fadeIn 0.6s ease both;
-}
-@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-.ambient-glow {
-  position: fixed;
-  top: -30%;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 800px;
-  height: 600px;
-  background: radial-gradient(ellipse at center,
-    rgba(232,97,26,0.06) 0%,
-    rgba(232,97,26,0.02) 40%,
-    transparent 70%);
-  pointer-events: none;
-  z-index: 0;
-}
-.login-card {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  max-width: 400px;
-  border-radius: 20px;
-  background: var(--card-bg);
-  border: 1px solid var(--border);
-  box-shadow: 0 1px 3px rgba(0,0,0,0.04), 0 8px 32px -8px rgba(0,0,0,0.08);
-}
-.card-inner {
-  padding: 40px 36px 32px;
-  display: flex;
-  flex-direction: column;
-}
-.logo-area { display: flex; justify-content: center; margin-bottom: 32px; }
-.logo { width: 56px; height: 56px; object-fit: contain; border-radius: 12px; }
-.auth-section {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-}
-.title {
-  font-family: 'Satoshi', sans-serif;
-  font-weight: 700;
-  font-size: 22px;
-  line-height: 1.3;
-  color: var(--text);
-  margin: 0 0 6px;
-  letter-spacing: -0.3px;
-}
-.subtitle {
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--text-dim);
-  margin: 0 0 24px;
-  max-width: 300px;
-}
-.action-badge {
-  margin-bottom: 16px;
-  display: flex;
-  justify-content: center;
-}
-.action-icon {
-  width: 44px;
-  height: 44px;
-  color: var(--accent);
-}
-.btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  height: 48px;
-  padding: 0 20px;
-  border-radius: 12px;
-  font-family: 'Satoshi', sans-serif;
-  font-weight: 600;
-  font-size: 14px;
-  letter-spacing: 0.1px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  border: none;
-  outline: none;
-  width: 100%;
-}
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn + .btn { margin-top: 10px; }
-.btn-primary {
-  background: linear-gradient(135deg, var(--accent-strong) 0%, var(--accent-deep) 100%);
-  color: #fff;
-  box-shadow: 0 1px 2px rgba(0,0,0,0.1), 0 0 0 1px rgba(232,97,26,0.12) inset;
-}
-.btn-primary:not(:disabled):hover {
-  background: linear-gradient(135deg, #ff6a1a 0%, var(--accent-strong) 100%);
-  box-shadow: 0 4px 16px rgba(232,97,26,0.25), 0 0 0 1px rgba(232,97,26,0.15) inset;
-  transform: translateY(-1px);
-}
-.btn-primary:not(:disabled):active { transform: translateY(0); }
-.btn-secondary {
-  background: rgba(0,0,0,0.03);
-  color: var(--text);
-  border: 1px solid rgba(0,0,0,0.08);
-}
-.btn-secondary:not(:disabled):hover {
-  background: rgba(0,0,0,0.06);
-  border-color: rgba(0,0,0,0.12);
-  transform: translateY(-1px);
-}
-.btn-icon { width: 18px; height: 18px; flex-shrink: 0; }
-.eth-icon { width: 14px; height: 22px; }
-.divider {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin: 14px 0;
-  width: 100%;
-}
-.divider-line { flex: 1; height: 1px; background: rgba(0,0,0,0.07); }
-.divider-text {
-  font-size: 12px;
-  color: rgba(0,0,0,0.25);
-  text-transform: uppercase;
-  letter-spacing: 1px;
-  font-weight: 500;
-}
-.success-badge { margin-bottom: 16px; display: flex; justify-content: center; }
-.success-icon { width: 44px; height: 44px; color: var(--accent); }
-.error-msg {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-top: 16px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: rgba(239,68,68,0.05);
-  border: 1px solid rgba(239,68,68,0.12);
-}
-.error-msg span {
-  font-size: 13px;
-  line-height: 1.4;
-  color: var(--danger);
-}
-.error-icon {
-  width: 16px;
-  height: 16px;
-  color: var(--danger);
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-.footer {
-  margin-top: 28px;
-  padding-top: 20px;
-  border-top: 1px solid rgba(0,0,0,0.05);
-  text-align: center;
-}
-.footer p {
-  font-size: 11px;
-  line-height: 1.5;
-  color: rgba(0,0,0,0.3);
-  margin: 0;
-}
-.footer a {
-  color: rgba(0,0,0,0.45);
-  text-decoration: none;
-  transition: color 0.15s ease;
-}
-.footer a:hover { color: rgba(0,0,0,0.7); }
-.result-section { display: flex; flex-direction: column; align-items: stretch; text-align: center; }
-.result-section .title { text-align: center; }
-.menu-list { display: flex; flex-direction: column; width: 100%; gap: 10px; }
-.menu-list .btn { text-decoration: none; margin-top: 0; }
-.warning-box {
-  width: 100%;
-  margin: 4px 0 16px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: rgba(220,38,38,0.06);
-  border: 1px solid rgba(220,38,38,0.18);
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--danger);
-  text-align: left;
-}
-.confirm-label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  margin-bottom: 16px;
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
-}
-.confirm-label input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--danger); }
-.btn-danger {
-  background: var(--danger);
-  color: #fff;
-  text-decoration: none;
-  margin-top: 16px;
-}
-.btn-danger:hover { background: #b91c1c; transform: translateY(-1px); }
-.btn-secondary[href] { text-decoration: none; margin-top: 16px; }
-.device-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; text-align: left; }
-.device-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border-strong);
-  background: rgba(0,0,0,0.02);
-}
-.device-meta { min-width: 0; }
-.device-name {
-  font-weight: 600;
-  font-size: 14px;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.device-sub {
-  font-size: 12px;
-  color: var(--text-dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.device-actions { display: flex; gap: 12px; flex-shrink: 0; }
-.btn-link {
-  appearance: none;
-  -webkit-appearance: none;
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  font-family: inherit;
-  line-height: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-strong);
-  text-decoration: none;
-  cursor: pointer;
-}
-.btn-link:hover { text-decoration: underline; }
-.btn-link.danger { color: var(--danger); }
-.info-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 12px 0;
-  text-align: left;
-}
-.info-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(0,0,0,0.03);
-}
-.info-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--text-mute);
-}
-.info-value { font-size: 13px; color: var(--text); word-break: break-all; }
-"##;
+pub(crate) const ACCOUNT_PAGE_CSS: &str = include_str!("account_page.css");
 
-const ACCOUNT_PAGE_JS: &str = r#"
-const BASE = document.body.dataset.base;
-const ACTION = document.body.dataset.action;
-const DEVICE_ID = document.body.dataset.deviceId || '';
-const TWO_RP = document.body.dataset.twoRp === 'true';
-// Session state: set by the server on load (returning visit), or by the first
-// re-auth response (this visit). Once authenticated, actions run against
-// /account/action with the CSRF token and no fresh signature.
-let AUTHED = document.body.dataset.authenticated === 'true';
-let CSRF = document.body.dataset.csrf || '';
-const $ = (id) => document.getElementById(id);
-
-const CHECK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="success-icon"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm13.36-1.814a.75.75 0 1 0-1.22-.872l-3.236 4.53L9.53 12.22a.75.75 0 0 0-1.06 1.06l2.25 2.25a.75.75 0 0 0 1.14-.094l3.75-5.25Z" clip-rule="evenodd"/></svg>';
-
-// -- Session-backed action (no fresh signature) ------------------------------
-// Runs an action against the live account session. Returns true on success.
-async function accountAction(action, deviceId) {
-  hideStatus();
-  try {
-    const r = await fetch(BASE + '/account/action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: action, device_id: deviceId || null, csrf: CSRF })
-    });
-    if (r.ok) {
-      const data = await r.json();
-      if (data.csrf) CSRF = data.csrf;
-      renderOutcome(data);
-      return true;
-    }
-    if (r.status === 401) {
-      // Session expired/invalid: drop back to a fresh re-auth.
-      AUTHED = false;
-      showReauth('Your session expired — please authenticate again.');
-      return false;
-    }
-    showStatus((await r.text()) || 'Action failed.');
-    return false;
-  } catch (e) {
-    showStatus('Error: ' + (e.message || e));
-    return false;
-  }
-}
-
-// Single-click confirm button (authenticated device_delete / deactivate / erase).
-function confirmAction() {
-  setBusy('btn-confirm', true, 'Working...');
-  accountAction(ACTION, DEVICE_ID).finally(() => setBusy('btn-confirm', false));
-}
-
-// Session gone: reload so the page renders the unauthenticated re-auth buttons.
-function showReauth(msg) {
-  if (msg) showStatus(msg);
-  setTimeout(() => { try { location.reload(); } catch (_) {} }, 1200);
-}
-
-async function authWallet() {
-  hideStatus();
-  setBusy('btn-wallet', true, 'Requesting signature...');
-  try {
-    if (!window.ethereum) { showStatus('No wallet detected. Install MetaMask or another EIP-1193 wallet.'); return; }
-    const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-    const address = accounts[0];
-    const did = 'did:pkh:eip155:1:' + address;
-    const domain = new URL(BASE).hostname;
-    // C1: fetch a server-issued single-use nonce (+ Expiration Time + Resources)
-    // bound to THIS action. The wallet signs these exact values; the server
-    // consumes the nonce once and rejects any replay or cross-action reuse.
-    const nr = await fetch(BASE + '/account/nonce?action=' + encodeURIComponent(ACTION));
-    if (!nr.ok) { const t = await nr.text(); showStatus(t || 'Could not start the action.'); return; }
-    const np = await nr.json();
-    const issuedAt = new Date().toISOString();
-    let message = domain + ' wants you to sign in with your Ethereum account:\n' +
-      address + '\n\nConfirm account action.\n\nURI: ' + BASE + '\nVersion: 1\nChain ID: 1\n' +
-      'Nonce: ' + np.nonce + '\nIssued At: ' + issuedAt + '\nExpiration Time: ' + np.expiration_time;
-    if (np.resources && np.resources.length) {
-      message += '\nResources:';
-      for (const r of np.resources) message += '\n- ' + r;
-    }
-    const signature = await window.ethereum.request({ method: 'personal_sign', params: [message, address] });
-    const r = await fetch(BASE + '/account/wallet', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: ACTION, did, message, signature, device_id: DEVICE_ID || null })
-    });
-    if (r.ok) {
-      const data = await r.json();
-      AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
-      renderOutcome(data);
-    } else {
-      const t = await r.text();
-      showStatus(t || 'Action failed.');
-    }
-  } catch (e) {
-    showStatus('Wallet error: ' + (e.message || e));
-  } finally {
-    setBusy('btn-wallet', false);
-  }
-}
-
-function hideSecondAssertion() {
-  const wrap = $('passkey-second-assertion');
-  if (wrap) wrap.classList.add('hidden');
-  const btn = $('btn-passkey-continue');
-  if (btn) btn.onclick = null;
-}
-
-function decodeRequestOptions(raw) {
-  const pk = Object.assign({}, raw.publicKey);
-  pk.challenge = base64ToBuffer(pk.challenge);
-  if (pk.allowCredentials) {
-    pk.allowCredentials = pk.allowCredentials.map((c) => ({ ...c, id: base64ToBuffer(c.id) }));
-  }
-  return { publicKey: pk };
-}
-
-async function postPasskeyFinish(sessionId, credential) {
-  return fetch(BASE + '/account/passkey/finish', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: ACTION,
-      device_id: DEVICE_ID || null,
-      session_id: sessionId,
-      id: credential.id,
-      rawId: bufferToBase64(credential.rawId),
-      type: credential.type,
-      response: {
-        authenticatorData: bufferToBase64(credential.response.authenticatorData),
-        clientDataJSON: bufferToBase64(credential.response.clientDataJSON),
-        signature: bufferToBase64(credential.response.signature),
-        userHandle: credential.response.userHandle ? bufferToBase64(credential.response.userHandle) : null
-      }
-    })
-  });
-}
-
-async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy) {
-  if (finishR.ok) {
-    const data = await finishR.json();
-    if (data && data.need_second_assertion === true && data.options) {
-      const wrap = $('passkey-second-assertion');
-      const btn = $('btn-passkey-continue');
-      if (wrap && btn) {
-        btn.onclick = () => continuePasskeySecondAssertion(sessionId, data.options, useLegacy);
-        wrap.classList.remove('hidden');
-      }
-      return;
-    }
-    hideSecondAssertion();
-    AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
-    renderOutcome(data);
-    return;
-  }
-  hideSecondAssertion();
-  const errBody = await finishR.clone().json().catch(() => null);
-  if (errBody && errBody.error === 'unknown_credential') {
-    // Progressive enhancement: prune the stale passkey from the picker. Privacy-safe
-    // (only signals an id the client just presented), best-effort + feature-detected.
-    // Only on the legacy RP (the host of this page); never signal the unified RP.
-    try {
-      if (
-        window.PublicKeyCredential &&
-        typeof PublicKeyCredential.signalUnknownCredential === 'function' &&
-        options.publicKey.rpId &&
-        options.publicKey.rpId === window.location.hostname
-      ) {
-        await PublicKeyCredential.signalUnknownCredential({ rpId: options.publicKey.rpId, credentialId: errBody.credential_id });
-      }
-    } catch (e) { /* best-effort prune; ignore */ }
-    showStatus(errBody.message || 'This passkey is no longer valid. Remove it from your device settings or use another sign-in method.');
-  } else {
-    const t = await finishR.text();
-    showStatus(t || 'Passkey authentication failed.');
-  }
-}
-
-function handlePasskeyCatch(e) {
-  // A cancelled / no-credential ceremony (NotAllowedError) is common when the
-  // scoped key lives on another device; steer to the escape hatch / wallet rather
-  // than a raw error string.
-  if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) {
-    showStatus('No passkey was used. Try "Use a different passkey" above, approve on another device, or sign with your wallet.');
-  } else {
-    showStatus('Passkey error: ' + (e.message || e));
-  }
-}
-
-async function continuePasskeySecondAssertion(sessionId, rawSecondOptions, useLegacy) {
-  hideStatus();
-  setBusy('btn-passkey-continue', true, 'Authenticating...');
-  try {
-    const options = decodeRequestOptions(rawSecondOptions);
-    const credential = await navigator.credentials.get({ publicKey: options.publicKey });
-    const finishR = await postPasskeyFinish(sessionId, credential);
-    await handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy);
-  } catch (e) {
-    handlePasskeyCatch(e);
-  } finally {
-    setBusy('btn-passkey-continue', false);
-  }
-}
-
-async function authPasskey(forceAll, useLegacy) {
-  hideStatus();
-  hideSecondAssertion();
-  const legacy = !!(useLegacy && TWO_RP);
-  const busyId = legacy ? 'btn-passkey-legacy' : 'btn-passkey';
-  setBusy(busyId, true, 'Authenticating...');
-  try {
-    const startR = await fetch(BASE + '/account/passkey/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // `all:true` is the escape hatch: re-run usernameless (offer every key) even
-      // when the siwx_user cookie scoped this picker to one account.
-      body: JSON.stringify({ action: ACTION, all: !!forceAll, legacy })
-    });
-    if (!startR.ok) { showStatus('Failed to start passkey authentication.'); return; }
-    const startData = await startR.json();
-    // Identity-scoped picker: when the server recognises this browser's account it
-    // returns `detected_mxid` and an allowCredentials limited to that account's keys.
-    // Surface "use a different passkey" so another account is never locked out.
-    renderPasskeyScope(forceAll ? null : startData.detected_mxid, legacy);
-    const sessionId = startData.session_id;
-    const options = decodeRequestOptions(startData);
-    const credential = await navigator.credentials.get({ publicKey: options.publicKey });
-    const finishR = await postPasskeyFinish(sessionId, credential);
-    await handlePasskeyFinishResponse(finishR, options, sessionId, legacy);
-  } catch (e) {
-    handlePasskeyCatch(e);
-  } finally {
-    setBusy(busyId, false);
-  }
-}
-
-// Render the "Showing passkeys for @mxid — use a different passkey" hint when the
-// picker is identity-scoped (detected_mxid present), or hide it (usernameless). The
-// mxid is set via textContent (never innerHTML) so it can never inject markup, and
-// the link is styled inline so it does not depend on a page-specific CSS class.
-function renderPasskeyScope(mxid, useLegacy) {
-  const el = $('passkey-scope');
-  if (!el) return;
-  el.textContent = '';
-  if (!mxid) { el.classList.add('hidden'); return; }
-  el.appendChild(document.createTextNode('Showing passkeys for ' + mxid + '. '));
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'btn-link';
-  btn.id = 'passkey-escape';
-  btn.textContent = 'Use a different passkey';
-  btn.style.cssText = 'background:none;border:none;padding:0;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;';
-  btn.onclick = () => authPasskey(true, !!useLegacy);
-  el.appendChild(btn);
-  el.classList.remove('hidden');
-}
-
-// -- Outcome rendering (MSC4191) ---------------------------------------------
-
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-function actionUrl(action, deviceId) {
-  let u = BASE + '/account?action=' + encodeURIComponent(action);
-  if (deviceId) u += '&device_id=' + encodeURIComponent(deviceId);
-  return u;
-}
-
-function lastSeen(d) {
-  if (!d.last_seen_ts) return 'never';
-  try { return new Date(d.last_seen_ts).toLocaleString(); } catch (_) { return String(d.last_seen_ts); }
-}
-
-function infoRow(label, value) {
-  return '<div class="info-row"><span class="info-label">' + esc(label) +
-    '</span><span class="info-value">' + esc(value) + '</span></div>';
-}
-
-function setAccountPhase(phase) {
-  document.body.dataset.uiPhase = phase;
-}
-
-function renderOutcome(data) {
-  switch (data && data.kind) {
-    case 'completed':
-      // Only the cross-signing reset answers 'completed'. What it completes is the
-      // approval: the client still has to publish its new keys, and the reset is not
-      // done until it has.
-      if (notifyOpenerResetApproved()) {
-        setAccountPhase('reset_opener_notified');
-        showTerminal('Reset approved',
-          'Your app is finishing the reset of your encryption keys. You can close this page.', true);
-      } else {
-        setAccountPhase('reset_manual_retry');
-        showTerminal('Reset approved',
-          'Return to your app to finish resetting your encryption keys. In Element, select Retry.', false);
-      }
-      break;
-    case 'reset_unconfirmed':
-      // Truthful non-success: the reset grant could not be confirmed effective.
-      // NEVER show the success banner here. Surface the server's guidance and keep
-      // the page open so the user can retry.
-      setAccountPhase('reset_unconfirmed');
-      showStatus(data.guidance || 'We could not confirm your encryption identity reset took effect. Please try again or contact support.');
-      break;
-    case 'deleted':
-      setAccountPhase('session_active');
-      showTerminal('Session signed out', 'This device can no longer access your account.', false);
-      // Stay in-session: re-list without a fresh signature.
-      $('terminal-actions').innerHTML =
-        '<button class="btn btn-secondary" data-act="org.matrix.devices_list">Back to your sessions</button>';
-      break;
-    case 'deactivated':
-      setAccountPhase('deactivated');
-      showTerminal('Account deactivated', 'Your account has been deactivated and you have been signed out everywhere.', false);
-      break;
-    case 'erased':
-      setAccountPhase('erased');
-      showTerminal('Account erased', 'Your account and all of its data have been permanently erased. This cannot be undone.', false);
-      break;
-    case 'reactivated':
-      setAccountPhase('session_active');
-      showTerminal('Account reactivated', 'Your account is active again. You can sign in as usual.', false);
-      break;
-    case 'profile':
-      setAccountPhase('session_active');
-      showResult('<div class="success-badge">' + CHECK_SVG + '</div>' +
-        '<h1 class="title">Your account</h1>' +
-        '<div class="info-list">' + infoRow('Matrix ID', data.user_id) + infoRow('DID', data.did) + '</div>');
-      break;
-    case 'devices':
-      setAccountPhase('session_active');
-      renderDevices(data.devices || []);
-      break;
-    case 'device':
-      setAccountPhase('session_active');
-      renderDevice(data.device);
-      break;
-    default:
-      setAccountPhase('session_active');
-      showTerminal('Done', 'You can close this page.', true);
-  }
-}
-
-// Tell the client that opened this page that the reset is approved, so it publishes its
-// new cross-signing keys at once. Element Web opens this page with window.open from its
-// MSC4312 card ("Continue to account" / "Retry") and listens there for the message
-// "authDone" from exactly that window (FallbackAuthEntry: it compares event.source);
-// on it, it repeats the keys/device_signing/upload that Synapse refused. Without the
-// message the person has to go back and select Retry; a reset left at that point is
-// half done: the new private keys are already in secret storage, the server still
-// publishes the old public ones, and the client can neither verify nor link a device.
-// The target origin is '*' because this page cannot know the client's origin (a
-// cross-origin opener's location is unreadable) and the message is the fixed word
-// "authDone": it carries nothing about the account, and acting on it only repeats a
-// request the opener itself must authorize with its own access token.
-// Returns whether a message was sent.
-function notifyOpenerResetApproved() {
-  if (ACTION !== 'org.matrix.cross_signing_reset') return false;
-  try {
-    if (!window.opener || window.opener.closed) return false;
-    window.opener.postMessage('authDone', '*');
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-function deviceRow(d) {
-  const name = esc(d.display_name || d.device_id);
-  const ip = d.last_seen_ip ? ' &middot; ' + esc(d.last_seen_ip) : '';
-  return '<div class="device-row"><div class="device-meta">' +
-    '<div class="device-name">' + name + '</div>' +
-    '<div class="device-sub">' + esc(d.device_id) + ' &middot; ' + esc(lastSeen(d)) + ip + '</div>' +
-    '</div><div class="device-actions">' +
-    '<button class="btn-link" data-act="org.matrix.device_view" data-dev="' + esc(d.device_id) + '">View</button>' +
-    '<button class="btn-link danger" data-act="org.matrix.device_delete" data-dev="' + esc(d.device_id) + '">Sign out</button>' +
-    '</div></div>';
-}
-
-function renderDevices(devices) {
-  const body = devices.length
-    ? '<div class="device-list">' + devices.map(deviceRow).join('') + '</div>'
-    : '<p class="subtitle">No active sessions.</p>';
-  showResult('<h1 class="title">Your sessions</h1>' + body);
-}
-
-function renderDevice(d) {
-  if (!d) { showStatus('Device not found.'); return; }
-  showResult('<h1 class="title">Session details</h1>' +
-    '<div class="info-list">' +
-      infoRow('Name', d.display_name || '(unnamed)') +
-      infoRow('Device ID', d.device_id) +
-      infoRow('Last seen', lastSeen(d)) +
-      (d.last_seen_ip ? infoRow('Last IP', d.last_seen_ip) : '') +
-    '</div>' +
-    '<button class="btn btn-danger" data-act="org.matrix.device_delete" data-dev="' + esc(d.device_id) + '">Sign out this session</button>' +
-    // Clicks are handled in-page (preventDefault, no history entry), so browser
-    // Back leaves the account page entirely. This is the only way back to the list.
-    '<button class="btn btn-secondary" data-act="org.matrix.devices_list">Back to your sessions</button>');
-}
-
-function showResult(html) {
-  $('auth-section').classList.add('hidden');
-  $('terminal-section').classList.add('hidden');
-  hideStatus();
-  const el = $('result-section');
-  el.innerHTML = html;
-  el.classList.remove('hidden');
-}
-
-function showTerminal(title, subtitle, autoClose) {
-  $('auth-section').classList.add('hidden');
-  $('result-section').classList.add('hidden');
-  hideStatus();
-  const section = $('terminal-section');
-  $('terminal-badge').innerHTML = CHECK_SVG;
-  $('terminal-title').textContent = title;
-  $('terminal-subtitle').textContent = subtitle || 'You can close this page.';
-  $('terminal-actions').innerHTML = '';
-  section.classList.remove('hidden');
-  // Auto-close only for terminal side effects (works when opened by window.open).
-  if (autoClose) setTimeout(() => { try { window.close(); } catch (_) {} }, 3000);
-}
-
-function showStatus(msg) {
-  const el = $('status');
-  $('status-text').textContent = msg;
-  el.classList.remove('hidden');
-}
-
-function hideStatus() { $('status').classList.add('hidden'); }
-
-function setBusy(id, busy, label) {
-  const el = $(id);
-  if (!el) return;
-  el.disabled = !!busy;
-  if (label !== undefined) {
-    if (busy) {
-      if (!el.dataset.origLabel) el.dataset.origLabel = el.querySelector('span').textContent;
-      el.querySelector('span').textContent = label;
-    } else if (el.dataset.origLabel) {
-      el.querySelector('span').textContent = el.dataset.origLabel;
-      delete el.dataset.origLabel;
-    }
-  }
-}
-
-function base64ToBuffer(b64) {
-  const padding = '='.repeat((4 - (b64.length % 4)) % 4);
-  const s = (b64 + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const raw = atob(s);
-  const buf = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);
-  return buf.buffer;
-}
-function bufferToBase64(buf) {
-  const bytes = new Uint8Array(buf);
-  let s = '';
-  bytes.forEach((b) => s += String.fromCharCode(b));
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-// Danger confirmation gate (deactivate or erase): keep the action buttons
-// disabled until the user ticks the confirm box. Covers BOTH the unauthenticated
-// re-auth buttons (btn-wallet/btn-passkey) and the authenticated single-click
-// confirm button (btn-confirm). Only the checkbox id differs per gate.
-(function () {
-  const cb = $('confirm-deactivate') || $('confirm-erase');
-  if (!cb) return;
-  const sync = () => {
-    ['btn-wallet', 'btn-passkey', 'btn-passkey-legacy', 'btn-confirm'].forEach((id) => {
-      const b = $(id);
-      if (b) b.disabled = !cb.checked;
-    });
-  };
-  cb.addEventListener('change', sync);
-  sync();
-})();
-
-// Explicit sign-out (POST /account/sign_out): ends this browser's account
-// session and passkey-picker hint and clears both cookies. Shown while the page
-// is authenticated.
-function syncSignOut() {
-  const b = $('btn-sign-out');
-  if (b) b.classList.toggle('hidden', !AUTHED);
-}
-async function signOut() {
-  hideStatus();
-  try {
-    const r = await fetch(BASE + '/account/sign_out', { method: 'POST' });
-    if (!r.ok) { showStatus('Sign-out failed — please try again.'); return; }
-    AUTHED = false; CSRF = ''; syncSignOut();
-    showTerminal('Signed out', 'This browser is signed out of account management.', false);
-  } catch (_) {
-    showStatus('Sign-out failed — please try again.');
-  }
-}
-syncSignOut();
-
-// In-page session actions: device View/Sign out buttons and the "back to
-// sessions" button carry data-act/data-dev and run against the live session
-// (no navigation, no fresh signature).
-document.addEventListener('click', (ev) => {
-  const b = ev.target.closest('[data-act]');
-  if (!b) return;
-  ev.preventDefault();
-  accountAction(b.getAttribute('data-act'), b.getAttribute('data-dev') || null);
-});
-
-// Authenticated landing: read actions auto-run on load (no button); destructive
-// actions render their own single confirm button (handled above). The empty
-// landing action shows the menu, which navigates normally.
-(function () {
-  if (!AUTHED || !ACTION) return;
-  const AUTO_RUN = [
-    'org.matrix.profile',
-    'org.matrix.devices_list', 'org.matrix.sessions_list',
-    'org.matrix.device_view', 'org.matrix.session_view',
-    // The org.matrix. name is the legacy alias, accepted for one upgrade cycle.
-    'io.inblock.account_reactivate', 'org.matrix.account_reactivate',
-    'org.matrix.cross_signing_reset'
-  ];
-  if (AUTO_RUN.indexOf(ACTION) !== -1) accountAction(ACTION, DEVICE_ID);
-})();
-"#;
+const ACCOUNT_PAGE_JS: &str = include_str!("account_page.js");
 
 #[cfg(test)]
 mod tests {
@@ -2794,12 +2079,28 @@ mod tests {
         )
         .0;
         assert!(
-            html.contains("api.fontshare.com/css?f[]=satoshi"),
-            "Satoshi font must be loaded"
+            !html.contains("api.fontshare.com"),
+            "must not fetch third-party Fontshare CDN CSS"
         );
         assert!(
             html.contains("--accent: #E8611A"),
             "brand accent must be set"
+        );
+        assert!(
+            html.contains("color-scheme: light dark"),
+            "light/dark color-scheme must be declared"
+        );
+        assert!(
+            html.contains("prefers-color-scheme: dark"),
+            "dark-mode media query must be present"
+        );
+        assert!(
+            html.contains(":focus-visible"),
+            "keyboard focus-visible styles must be present"
+        );
+        assert!(
+            html.contains("max-width: 440px"),
+            "desktop card max-width must be 440px"
         );
         assert!(
             html.contains("ambient-glow"),
@@ -3567,6 +2868,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Homeserver {
         users: Arc<Mutex<HashMap<String, Lifecycle>>>,
+        devices: Arc<Mutex<HashMap<String, Vec<DeviceInfo>>>>,
         calls: Arc<Mutex<Vec<String>>>,
         fail_delete_user: bool,
     }
@@ -3632,6 +2934,45 @@ mod tests {
             hs.users.lock().unwrap().insert(lp, Lifecycle::default());
             StatusCode::OK
         }
+        async fn provision_user(
+            State(hs): State<Homeserver>,
+            Json(body): Json<serde_json::Value>,
+        ) -> axum::response::Response {
+            let lp = body["localpart"].as_str().unwrap().to_string();
+            hs.users.lock().unwrap().insert(lp, Lifecycle::default());
+            (StatusCode::OK, Json(serde_json::json!({ "created": true }))).into_response()
+        }
+        async fn list_devices(
+            State(hs): State<Homeserver>,
+            axum::extract::Path(user_id): axum::extract::Path<String>,
+        ) -> axum::response::Response {
+            hs.calls.lock().unwrap().push("list_devices".to_string());
+            let lp = user_id
+                .strip_prefix('@')
+                .and_then(|s| s.split(':').next())
+                .unwrap_or(&user_id)
+                .to_string();
+            let list = hs
+                .devices
+                .lock()
+                .unwrap()
+                .get(&lp)
+                .cloned()
+                .unwrap_or_default();
+            (StatusCode::OK, Json(serde_json::json!({ "devices": list }))).into_response()
+        }
+        async fn delete_device(
+            State(hs): State<Homeserver>,
+            Json(body): Json<serde_json::Value>,
+        ) -> StatusCode {
+            hs.calls.lock().unwrap().push("delete_device".to_string());
+            let lp = body["localpart"].as_str().unwrap().to_string();
+            let dev_id = body["device_id"].as_str().unwrap().to_string();
+            if let Some(list) = hs.devices.lock().unwrap().get_mut(&lp) {
+                list.retain(|d| d.device_id != dev_id);
+            }
+            StatusCode::NO_CONTENT
+        }
 
         let hs = Homeserver {
             fail_delete_user,
@@ -3643,8 +2984,14 @@ mod tests {
             .insert(localpart.to_string(), Lifecycle::default());
         let app = Router::new()
             .route("/_synapse/mas/is_localpart_available", get(available))
+            .route("/_synapse/mas/provision_user", post(provision_user))
             .route("/_synapse/mas/delete_user", post(delete_user))
             .route("/_synapse/mas/reactivate_user", post(reactivate_user))
+            .route(
+                "/_synapse/admin/v2/users/{user_id}/devices",
+                get(list_devices),
+            )
+            .route("/_synapse/mas/delete_device", post(delete_device))
             .with_state(hs.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4143,6 +3490,161 @@ mod tests {
         assert!(two_rp.contains("data.need_second_assertion === true"));
         assert!(two_rp.contains("options.publicKey.rpId === window.location.hostname"));
         assert!(two_rp.contains("authPasskey(true, !!useLegacy)"));
+    }
+
+    #[test]
+    fn account_page_ux_navigation_return_and_grok_d5_guards() {
+        let html = account_page_with_options(
+            AccountPageQuery {
+                action: Some("org.matrix.device_view".to_string()),
+                device_id: Some("DEV_ENTRY".to_string()),
+                id_token_hint: None,
+            },
+            "https://siwx.example.com",
+            Some("csrf-tok"),
+            "",
+            false,
+            &["https://element.example.org".to_string()],
+        )
+        .0;
+
+        // Persistent header + top status banner + return origins + UI observability
+        assert!(html.contains(r#"id="acct-header""#));
+        assert!(html.contains(r#"id="acct-root-link""#));
+        assert!(html.contains(r#"id="btn-sign-out""#));
+        assert!(html.contains(r#"role="alert" aria-live="assertive""#));
+        assert!(html.contains(r#"data-return-origins="[&quot;https://element.example.org&quot;]""#));
+        assert!(html.contains(r#"data-ui-phase="session_active""#));
+        assert!(html.contains(r#"data-ui-view="device_view""#));
+
+        // History sync + in-place 401 reauth (no location.reload)
+        assert!(html.contains("history.pushState"));
+        assert!(html.contains("addEventListener('popstate'"));
+        assert!(!html.contains("location.reload"));
+
+        // Grok D5: no current_device_id query param and no "This device" claim
+        assert!(!html.contains("current_device_id"));
+        assert!(!html.contains("This device"));
+        assert!(html.contains("Selected session"));
+        assert!(html.contains("sessionStorage"));
+
+        // 2-step inline confirmation hooks & metadata/a11y helpers
+        assert!(html.contains("device-delete-confirm"));
+        assert!(html.contains("btn-device-signout-confirm"));
+        assert!(html.contains("btn-device-signout-cancel"));
+        assert!(html.contains("row-confirm"));
+        assert!(html.contains("formatLastSeenHtml"));
+        assert!(html.contains("btn-copy-device-id"));
+        assert!(html.contains("resolveReturnTarget"));
+        assert!(html.contains("btn-retry-reset"));
+
+        // Authed DeviceDelete confirmation page emits OwnedAcctDeviceDeleteConfirm
+        let del_html = account_page_inner(
+            AccountPageQuery {
+                action: Some("org.matrix.device_delete".to_string()),
+                device_id: Some("DEV_ENTRY".to_string()),
+                id_token_hint: None,
+            },
+            "https://siwx.example.com",
+            Some("csrf-tok"),
+            "",
+        )
+        .0;
+        assert!(del_html.contains(r#"id="btn-confirm""#));
+    }
+
+    #[tokio::test]
+    async fn execute_devices_list_device_view_and_device_delete_roundtrip() {
+        let Some(redis) = test_redis().await else {
+            return;
+        };
+        let (did, localpart) = fresh_account();
+        let (client, hs) = spawn_homeserver(&localpart, false).await;
+        let client = client.with_admin_mint(redis.clone(), "siwx-admin".to_string(), 300);
+        let server = Some("matrix.test");
+
+        hs.devices.lock().unwrap().insert(
+            localpart.clone(),
+            vec![
+                DeviceInfo {
+                    device_id: "DEV_ONE".to_string(),
+                    display_name: Some("Element Web".to_string()),
+                    last_seen_ip: Some("192.0.2.10".to_string()),
+                    last_seen_ts: Some(1_700_000_000_000),
+                },
+                DeviceInfo {
+                    device_id: "DEV_TWO".to_string(),
+                    display_name: Some("Element X".to_string()),
+                    last_seen_ip: None,
+                    last_seen_ts: None,
+                },
+            ],
+        );
+
+        let list = execute_action(
+            Action::DevicesList,
+            None,
+            &did,
+            Some(&client),
+            &redis,
+            server,
+        )
+        .await
+        .expect("devices_list must succeed");
+        match list {
+            ActionOutcome::Devices { devices } => assert_eq!(devices.len(), 2),
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        let view = execute_action(
+            Action::DeviceView,
+            Some("DEV_ONE"),
+            &did,
+            Some(&client),
+            &redis,
+            server,
+        )
+        .await
+        .expect("device_view must succeed");
+        match view {
+            ActionOutcome::Device { device } => assert_eq!(device.device_id, "DEV_ONE"),
+            other => panic!("expected Device, got {other:?}"),
+        }
+
+        let deleted = execute_action(
+            Action::DeviceDelete,
+            Some("DEV_ONE"),
+            &did,
+            Some(&client),
+            &redis,
+            server,
+        )
+        .await
+        .expect("device_delete must succeed");
+        assert_eq!(
+            deleted,
+            ActionOutcome::Deleted {
+                device_id: "DEV_ONE".to_string()
+            }
+        );
+
+        let after = execute_action(
+            Action::DevicesList,
+            None,
+            &did,
+            Some(&client),
+            &redis,
+            server,
+        )
+        .await
+        .expect("devices_list after delete must succeed");
+        match after {
+            ActionOutcome::Devices { devices } => {
+                assert_eq!(devices.len(), 1);
+                assert_eq!(devices[0].device_id, "DEV_TWO");
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
     }
 }
 
