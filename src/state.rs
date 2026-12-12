@@ -46,7 +46,7 @@ impl MarkerMode {
     }
 }
 
-/// Every canonical state modeled in `spec/tla/Types.tla` (42 states: 28 OWNED, 11 OBSERVED, 3 OUT).
+/// Every canonical state modeled in `spec/tla/Types.tla` (53 states: 39 OWNED, 11 OBSERVED, 3 OUT).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CanonicalState {
     // SM1: Auth, wallet, dual-RP passkey, /link/webauthn
@@ -71,6 +71,18 @@ pub enum CanonicalState {
     OwnedAcctResetUnconfirmed,
     OwnedAcctDeactivated,
     OwnedAcctErased,
+    // SM7: /account session details, dual-RP passkey re-auth & navigation
+    OwnedAcctPasskeyUnifiedStart,
+    OwnedAcctPasskeyNeedSecondAssertion,
+    OwnedAcctPasskeyLegacyFallback,
+    OwnedAcctMenu,
+    OwnedAcctProfile,
+    OwnedAcctDevicesList,
+    OwnedAcctDeviceView,
+    OwnedAcctDeviceDeleteConfirm,
+    OwnedAcctDeviceDeleted,
+    OwnedAcctSignedOut,
+    OwnedAcctSessionExpired401,
     // SM4: OAuth code, Lua grant rotation, Synapse device & SS4 flags
     OwnedGrantCodePeekedFault,
     OwnedGrantActive,
@@ -123,6 +135,17 @@ impl CanonicalState {
         Self::OwnedAcctResetUnconfirmed,
         Self::OwnedAcctDeactivated,
         Self::OwnedAcctErased,
+        Self::OwnedAcctPasskeyUnifiedStart,
+        Self::OwnedAcctPasskeyNeedSecondAssertion,
+        Self::OwnedAcctPasskeyLegacyFallback,
+        Self::OwnedAcctMenu,
+        Self::OwnedAcctProfile,
+        Self::OwnedAcctDevicesList,
+        Self::OwnedAcctDeviceView,
+        Self::OwnedAcctDeviceDeleteConfirm,
+        Self::OwnedAcctDeviceDeleted,
+        Self::OwnedAcctSignedOut,
+        Self::OwnedAcctSessionExpired401,
         Self::OwnedGrantCodePeekedFault,
         Self::OwnedGrantActive,
         Self::OwnedGrantRotatedReplayable,
@@ -170,6 +193,17 @@ impl CanonicalState {
             Self::OwnedAcctResetUnconfirmed => "OWNED_ACCT_RESET_UNCONFIRMED",
             Self::OwnedAcctDeactivated => "OWNED_ACCT_DEACTIVATED",
             Self::OwnedAcctErased => "OWNED_ACCT_ERASED",
+            Self::OwnedAcctPasskeyUnifiedStart => "OWNED_ACCT_PASSKEY_UNIFIED_START",
+            Self::OwnedAcctPasskeyNeedSecondAssertion => "OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION",
+            Self::OwnedAcctPasskeyLegacyFallback => "OWNED_ACCT_PASSKEY_LEGACY_FALLBACK",
+            Self::OwnedAcctMenu => "OWNED_ACCT_MENU",
+            Self::OwnedAcctProfile => "OWNED_ACCT_PROFILE",
+            Self::OwnedAcctDevicesList => "OWNED_ACCT_DEVICES_LIST",
+            Self::OwnedAcctDeviceView => "OWNED_ACCT_DEVICE_VIEW",
+            Self::OwnedAcctDeviceDeleteConfirm => "OWNED_ACCT_DEVICE_DELETE_CONFIRM",
+            Self::OwnedAcctDeviceDeleted => "OWNED_ACCT_DEVICE_DELETED",
+            Self::OwnedAcctSignedOut => "OWNED_ACCT_SIGNED_OUT",
+            Self::OwnedAcctSessionExpired401 => "OWNED_ACCT_SESSION_EXPIRED_401",
             Self::OwnedGrantCodePeekedFault => "OWNED_GRANT_CODE_PEEKED_FAULT",
             Self::OwnedGrantActive => "OWNED_GRANT_ACTIVE",
             Self::OwnedGrantRotatedReplayable => "OWNED_GRANT_ROTATED_REPLAYABLE",
@@ -218,6 +252,17 @@ impl CanonicalState {
             | Self::OwnedAcctResetUnconfirmed
             | Self::OwnedAcctDeactivated
             | Self::OwnedAcctErased
+            | Self::OwnedAcctPasskeyUnifiedStart
+            | Self::OwnedAcctPasskeyNeedSecondAssertion
+            | Self::OwnedAcctPasskeyLegacyFallback
+            | Self::OwnedAcctMenu
+            | Self::OwnedAcctProfile
+            | Self::OwnedAcctDevicesList
+            | Self::OwnedAcctDeviceView
+            | Self::OwnedAcctDeviceDeleteConfirm
+            | Self::OwnedAcctDeviceDeleted
+            | Self::OwnedAcctSignedOut
+            | Self::OwnedAcctSessionExpired401
             | Self::OwnedGrantCodePeekedFault
             | Self::OwnedGrantActive
             | Self::OwnedGrantRotatedReplayable

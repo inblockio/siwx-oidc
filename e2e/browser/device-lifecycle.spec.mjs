@@ -366,9 +366,10 @@ test('R-G1: one re-auth covers list + view + delete (single signature)', async (
   await expect(page.locator('#result-section')).toContainText('Session details');
   await expect(page.locator('#result-section')).toContainText('SIWX_g1_a');
 
-  // Delete device A from the detail view (session-backed, no new signature).
+  // Delete device A from the detail view (2-step inline confirm, session-backed, no new signature).
   await page.locator('#result-section')
     .getByRole('button', { name: 'Sign out this session' }).click();
+  await page.locator('#btn-device-signout-confirm').click();
   await expect(page.getByText('Session signed out')).toBeVisible();
 
   // EXACTLY ONE wallet signature covered list + view + delete.

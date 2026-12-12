@@ -18,10 +18,12 @@ class TestCheckTlaLedger(unittest.TestCase):
         ew, syn, tiers = mod.parse_types_tla(mod.TYPES_TLA)
         self.assertEqual(ew, "v1.12.35")
         self.assertEqual(syn, "v1.165.0")
-        self.assertEqual(len(tiers["OWNED"]), 28)
+        self.assertEqual(len(tiers["OWNED"]), 39)
         self.assertEqual(len(tiers["OBSERVED"]), 11)
         self.assertEqual(len(tiers["OUT"]), 3)
         self.assertIn("OWNED_AUTH_LINK_REFUSED_DEAD_ACCOUNT", tiers["OWNED"])
+        self.assertIn("OWNED_ACCT_PASSKEY_UNIFIED_START", tiers["OWNED"])
+        self.assertIn("OWNED_ACCT_DEVICE_VIEW", tiers["OWNED"])
         self.assertIn("OBS_CRYPTO_HALF_RESET_QR_BLOCKED", tiers["OBSERVED"])
         self.assertIn("OUT_PASSKEY_LOST_UNRECOVERABLE", tiers["OUT"])
 
@@ -72,6 +74,18 @@ class TestCheckTlaLedger(unittest.TestCase):
             # Changing Element Web or Synapse tag must invalidate cached OBSERVED evidence.
             self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.36", "v1.165.0"), {})
             self.assertEqual(mod.load_observed_evidence(ev_path, "v1.12.35", "v1.166.0"), {})
+
+    def test_parse_tlc_specte_flags_handles_v174_and_v180(self) -> None:
+        self.assertEqual(
+            mod.parse_tlc_specte_flags("TLC [-cleanup] [-generateSpecTE] [-metadir path]"),
+            (False, False),
+        )
+        self.assertEqual(
+            mod.parse_tlc_specte_flags(
+                "TLC [-cleanup] [-noGenerateSpecTE] [-teSpecOutDir path] [-metadir path]"
+            ),
+            (True, True),
+        )
 
 
 if __name__ == "__main__":

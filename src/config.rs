@@ -403,6 +403,14 @@ pub struct Config {
     /// When absent, defaults to `{base_url}/account`.
     /// Env: `SIWEOIDC_ACCOUNT_MANAGEMENT_URI`
     pub account_management_uri: Option<Url>,
+    /// Optional allowlist of exact origins that `/account` terminal views may
+    /// offer a "Return to {hostname}" link back to (handles Element's
+    /// `rel="noreferrer"`). Each entry must be `https://host[:port]` with no
+    /// path, query, fragment, userinfo, or trailing slash; `http://localhost`
+    /// and `http://127.0.0.1` are permitted only when `base_url` is localhost.
+    /// Env: `SIWXOIDC_ACCOUNT_RETURN_ORIGINS`
+    #[serde(default)]
+    pub account_return_origins: Vec<String>,
     /// Lifetime, in seconds, of an admin-scoped token minted at
     /// `POST /oauth2/admin_token`.
     ///
@@ -695,6 +703,87 @@ impl Config {
         Ok(())
     }
 
+    /// Validate `account_return_origins` (`SIWXOIDC_ACCOUNT_RETURN_ORIGINS`) at
+    /// startup and return canonical `scheme://host[:port]` origin strings.
+    ///
+    /// Security (Grok D4): refuses wildcard hosts, arbitrary `http:` origins,
+    /// paths, queries, fragments, userinfo, and trailing slashes so `/account`
+    /// never becomes an open redirect. `http://localhost[:port]` and
+    /// `http://127.0.0.1[:port]` are permitted only when `base_url` is itself
+    /// localhost/127.0.0.1.
+    pub fn validated_account_return_origins(&self) -> Result<Vec<String>, String> {
+        let base_is_localhost = matches!(self.base_url.host_str(), Some("localhost" | "127.0.0.1"));
+        let mut out = Vec::with_capacity(self.account_return_origins.len());
+        for (idx, raw) in self.account_return_origins.iter().enumerate() {
+            let entry_num = idx + 1;
+            if raw.is_empty() || raw.trim() != raw {
+                return Err(format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} must be a non-empty origin without leading or trailing whitespace"
+                ));
+            }
+            // Check raw authority termination before Url::parse normalizes dot-segments (e.g. `/.`).
+            if raw.ends_with('/')
+                || raw.contains('?')
+                || raw.contains('#')
+                || raw
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| rest.contains('/'))
+            {
+                return Err(format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} must be an exact origin (scheme://host[:port]) with no path, query, fragment, or trailing slash"
+                ));
+            }
+            let url = Url::parse(raw).map_err(|_| {
+                format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} is not a valid origin URL"
+                )
+            })?;
+            if !url.username().is_empty() || url.password().is_some() || url.path() != "/" {
+                return Err(format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} must not contain userinfo or a path"
+                ));
+            }
+            let host = url.host_str().ok_or_else(|| {
+                format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} must have a host"
+                )
+            })?;
+            if host.contains('*') {
+                return Err(format!(
+                    "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                     entry #{entry_num} must not use a wildcard host; list exact origins"
+                ));
+            }
+            match url.scheme() {
+                "https" => {}
+                "http" => {
+                    if !base_is_localhost || !matches!(host, "localhost" | "127.0.0.1") {
+                        return Err(format!(
+                            "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                             entry #{entry_num} uses http, which is allowed only for localhost/127.0.0.1 when base_url is localhost"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
+                         entry #{entry_num} uses an unsupported scheme; expected https"
+                    ));
+                }
+            }
+            let canonical = url.origin().ascii_serialization();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        Ok(out)
+    }
+
     /// The absolute-lifetime caps the grant store enforces (I6), or the
     /// reason the configured values are refused.
     pub fn grant_lifetime(&self) -> Result<siwx_oidc::db::grant::GrantLifetime, String> {
@@ -856,6 +945,7 @@ impl Default for Config {
             op_tos_uri: None,
             op_policy_uri: None,
             account_management_uri: None,
+            account_return_origins: Vec::new(),
             admin_token_ttl_secs: 300,
             admin_token_localpart: "siwx-admin".to_string(),
             grant_absolute_lifetime_secs: None,
@@ -2122,6 +2212,73 @@ mod tests {
                 assert_eq!(c.redis_url.as_str(), url, "the URL is untouched");
                 assert_eq!(leaked_window(&error, &password), None, "{error}");
             }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn account_return_origins_enforces_strict_origin_allowlist() {
+        Jail::expect_with(|jail| {
+            scrub_config_env(jail);
+            jail.set_env("SIWXOIDC_BASE_URL", "https://id.example.org");
+            jail.set_env(
+                "SIWXOIDC_ACCOUNT_RETURN_ORIGINS",
+                r#"["https://element.example.org","https://app.example.org:8443","https://element.example.org"]"#,
+            );
+            let cfg = figment().extract::<Config>()?;
+            assert_eq!(
+                cfg.validated_account_return_origins().unwrap(),
+                vec![
+                    "https://element.example.org".to_string(),
+                    "https://app.example.org:8443".to_string(),
+                ]
+            );
+
+            for bad in [
+                "https://element.example.org/",
+                "https://a.example/.",
+                "https://element.example.org/app",
+                "https://element.example.org?next=/",
+                "https://element.example.org#frag",
+                "https://user:supersecretpass@element.example.org",
+                "supersecretscheme:supersecretpass@element.example.org",
+                "https://*.example.org",
+                "http://element.example.org",
+                "http://localhost:8080",
+                "javascript:alert(1)",
+                "",
+            ] {
+                let mut c = cfg.clone();
+                c.account_return_origins = vec![bad.to_string()];
+                let err = c.validated_account_return_origins().expect_err(&format!(
+                    "must reject {bad:?} when base_url is https://id.example.org"
+                ));
+                assert!(err.contains("entry #1"), "missing 1-based index: {err}");
+                assert!(
+                    !err.contains("supersecretpass")
+                        && !err.contains("supersecretscheme")
+                        && !err.contains("element.example.org")
+                        && !err.contains("a.example"),
+                    "validation error leaked raw origin/userinfo: {err}"
+                );
+            }
+
+            // Localhost http is permitted ONLY when base_url is localhost/127.0.0.1.
+            let mut local = cfg;
+            local.base_url = Url::parse("http://localhost:18080").unwrap();
+            local.account_return_origins = vec![
+                "http://localhost:8080".to_string(),
+                "http://127.0.0.1:3000".to_string(),
+            ];
+            assert_eq!(
+                local.validated_account_return_origins().unwrap(),
+                vec![
+                    "http://localhost:8080".to_string(),
+                    "http://127.0.0.1:3000".to_string(),
+                ]
+            );
+            local.account_return_origins = vec!["http://element.example.org".to_string()];
+            assert!(local.validated_account_return_origins().is_err());
             Ok(())
         });
     }

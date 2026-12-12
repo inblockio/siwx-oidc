@@ -17,6 +17,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -31,8 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-PINNED_TLA_VERSION = "v1.8.0"
-PINNED_TLA_SHA256 = "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+PINNED_TLA_VERSION = "v1.7.4"
+PINNED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TLA_DIR = REPO_ROOT / "spec" / "tla"
@@ -46,6 +47,7 @@ POSITIVE_MODELS: List[Tuple[str, str, str]] = [
     ("GrantDevice.tla", "MC_GrantDevice.cfg", "SM4 OAuth code, Lua grant rotation & SS4 device lifecycle"),
     ("CryptoResetQR.tla", "MC_CryptoResetQR.cfg", "SM3+SM5 Cross-signing, 4S tombstone, reset & QR linking"),
     ("ClientWindow.tla", "MC_ClientWindow.cfg", "SM6 Client modal stack, popup, OS overlays & busy timeout"),
+    ("SessionDetails.tla", "MC_SessionDetails.cfg", "SM7 /account session details, dual-RP passkey re-auth & navigation"),
     ("SystemFlow.tla", "SystemFlow.cfg", "End-to-end synchronized composition & AlwaysRecoverable"),
 ]
 
@@ -76,10 +78,40 @@ NEGATIVE_CONTROLS: List[Tuple[str, str, List[str], str]] = [
         "Reproduces stacked-modal occlusion and Phase.Busy timeout wedge",
     ),
     (
+        "SessionDetails.tla",
+        "Legacy_AccountWrongRpId.cfg",
+        ["UnifiedKeyReachableInTwoRp"],
+        "Reproduces 5bb8957 /account host-RP passkey locking out UnifiedOnly keys",
+    ),
+    (
+        "SessionDetails.tla",
+        "Legacy_AccountPrunesUnifiedRp.cfg",
+        ["NoSignalUnknownOnUnifiedRp"],
+        "Reproduces unguarded signalUnknownCredential pruning Unified RP keys",
+    ),
+    (
         "SystemFlow.tla",
         "SystemFlow_LegacyBugRepro.cfg",
         ["CrossLayerShellConsistent", "CrossLayerNoOrphanQr"],
         "Reproduces cross-layer half-reset escape into shell & orphan QR device",
+    ),
+]
+
+
+# Reachability proofs (LegacyMode = FALSE): each MUST FAIL in TLC on the negated
+# reachability invariant, witnessing a concrete trace to the target state.
+REACHABILITY_PROOFS: List[Tuple[str, str, List[str], str]] = [
+    (
+        "SessionDetails.tla",
+        "Reach_TwoRpUnified1Tap.cfg",
+        ["NotTwoRpUnified1TapAuthed"],
+        "1-tap TwoRp + UnifiedOnly reaches Authed & DeviceView",
+    ),
+    (
+        "SessionDetails.tla",
+        "Reach_TwoRpUnified2Tap.cfg",
+        ["NotTwoRpUnified2TapAuthed"],
+        "2-tap TwoRp + UnifiedOnly (NeedSecondAssertion -> UserClick -> Authed) reaches DeviceView",
     ),
 ]
 
@@ -164,7 +196,30 @@ def make_work_root() -> Path:
     return p
 
 
-def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path) -> TlcResult:
+def parse_tlc_specte_flags(help_text: str) -> Tuple[bool, bool]:
+    return ("-noGenerateSpecTE" in help_text, "-teSpecOutDir" in help_text)
+
+
+def detect_tlc_specte_flags(jar: Path) -> Tuple[bool, bool]:
+    proc = subprocess.run(
+        ["java", "-cp", str(jar), "tlc2.TLC", "-h"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    return parse_tlc_specte_flags(proc.stdout)
+
+
+def run_tlc(
+    jar: Path,
+    module: str,
+    cfg: str,
+    description: str,
+    work_root: Path,
+    workers: int = 1,
+    specte_flags: Tuple[bool, bool] = (False, False),
+) -> TlcResult:
     metadir = Path(tempfile.mkdtemp(prefix="tlc_", dir=work_root))
     t0 = time.monotonic()
     try:
@@ -177,14 +232,20 @@ def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path)
             str(jar),
             "tlc2.TLC",
             "-workers",
-            "auto",
+            str(workers),
             "-cleanup",
+        ]
+        if specte_flags[0]:
+            cmd.append("-noGenerateSpecTE")
+        if specte_flags[1]:
+            cmd.extend(["-teSpecOutDir", str(metadir)])
+        cmd.extend([
             "-metadir",
             str(metadir),
             "-config",
             str(TLA_DIR / cfg),
             str(TLA_DIR / module),
-        ]
+        ])
         proc = subprocess.run(
             cmd,
             cwd=str(TLA_DIR),
@@ -210,8 +271,6 @@ def run_tlc(jar: Path, module: str, cfg: str, description: str, work_root: Path)
         )
     finally:
         shutil.rmtree(metadir, ignore_errors=True)
-        for ttrace in TLA_DIR.glob("*_TTrace_*"):
-            ttrace.unlink(missing_ok=True)
 
 
 def parse_markers(patterns: List[str]) -> Dict[str, List[dict]]:
@@ -294,6 +353,7 @@ def render_ledger(
     tiers: Dict[str, List[str]],
     pos_results: List[TlcResult],
     neg_results: List[Tuple[TlcResult, List[str]]],
+    reach_results: List[Tuple[TlcResult, List[str]]],
     markers: Dict[str, List[dict]],
     accepted_gaps: Dict[str, dict],
 ) -> str:
@@ -324,7 +384,7 @@ def render_ledger(
     lines.extend(
         [
             "",
-            "## Negative-Control Bug Reproductions (LegacyMode = TRUE — All Must Fail)",
+            "## Negative-Control Bug Reproductions (Fault-Injected — All Must Fail)",
             "",
             "| Module | Config | Expected Failure | Violated Invariant | Result |",
             "|---|---|---|---|---|",
@@ -334,6 +394,21 @@ def render_ledger(
         inv = r.violated_invariant or "unknown"
         lines.append(
             f"| `{r.module}` | `{r.cfg}` | {r.description} | `{inv}` | PASS (reproduced) |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Reachability Proofs (LegacyMode = FALSE — Counterexample Proves Reachability)",
+            "",
+            "| Module | Config | Target State Proven Reachable | Witnessed Negation | Result |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for r, _expected in reach_results:
+        inv = r.violated_invariant or "unknown"
+        lines.append(
+            f"| `{r.module}` | `{r.cfg}` | {r.description} | `{inv}` | PASS (reachable) |"
         )
 
     def summarize_tier(tier_name: str, ids: List[str]) -> Tuple[int, int]:
@@ -419,39 +494,88 @@ def main() -> int:
 
     pos_results: List[TlcResult] = []
     neg_results: List[Tuple[TlcResult, List[str]]] = []
+    reach_results: List[Tuple[TlcResult, List[str]]] = []
 
     if not args.markers_only:
         assert jar is not None
         work_root = make_work_root()
+        specte_flags = detect_tlc_specte_flags(jar)
         total_t0 = time.monotonic()
         failed = False
 
-        print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
-        for module, cfg, desc in POSITIVE_MODELS:
-            res = run_tlc(jar, module, cfg, desc, work_root)
-            pos_results.append(res)
-            status = "PASS" if res.returncode == 0 else "FAIL"
-            print(
-                f"  [{status}] {module} ({cfg}): {res.distinct_states} distinct states "
-                f"in {res.elapsed_s:.2f}s"
-            )
-            if res.returncode != 0:
-                failed = True
-                print(res.output, file=sys.stderr)
+        max_pool = min(4, max(2, os.cpu_count() or 2))
 
-        print("=== TLC Negative Controls (LegacyMode = TRUE — must fail) ===")
-        for module, cfg, expected_invs, desc in NEGATIVE_CONTROLS:
-            res = run_tlc(jar, module, cfg, desc, work_root)
-            neg_results.append((res, expected_invs))
-            ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
-            status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
-            print(
-                f"  [{status}] {module} ({cfg}): violated={res.violated_invariant} "
-                f"in {res.elapsed_s:.2f}s"
+        def tlc_workers_for(cfg: str) -> int:
+            if cfg in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg"):
+                return min(4, max(2, (os.cpu_count() or 2) // 2))
+            return 1
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
+            # Submit heaviest models first so they don't wait behind fast startup-bound jobs,
+            # while still collecting and printing results in canonical declaration order.
+            indexed_jobs = (
+                [("pos", i, m, c, d) for i, (m, c, d) in enumerate(POSITIVE_MODELS)]
+                + [("neg", i, m, c, d) for i, (m, c, _e, d) in enumerate(NEGATIVE_CONTROLS)]
+                + [("reach", i, m, c, d) for i, (m, c, _e, d) in enumerate(REACHABILITY_PROOFS)]
             )
-            if not ok:
-                failed = True
-                print(res.output, file=sys.stderr)
+            indexed_jobs.sort(key=lambda j: 0 if j[3] in ("MC_SessionDetails.cfg", "MC_ClientWindow.cfg") else 1)
+
+            fut_map: Dict[Tuple[str, int], concurrent.futures.Future] = {}
+            for kind, idx, module, cfg, desc in indexed_jobs:
+                fut_map[(kind, idx)] = pool.submit(
+                    run_tlc, jar, module, cfg, desc, work_root, tlc_workers_for(cfg), specte_flags
+                )
+
+            pos_futs = [fut_map[("pos", i)] for i in range(len(POSITIVE_MODELS))]
+            neg_futs = [
+                (fut_map[("neg", i)], expected_invs)
+                for i, (_m, _c, expected_invs, _d) in enumerate(NEGATIVE_CONTROLS)
+            ]
+            reach_futs = [
+                (fut_map[("reach", i)], expected_invs)
+                for i, (_m, _c, expected_invs, _d) in enumerate(REACHABILITY_PROOFS)
+            ]
+
+            print(f"=== TLC Positive Models ({PINNED_TLA_VERSION}) ===")
+            for fut in pos_futs:
+                res = fut.result()
+                pos_results.append(res)
+                status = "PASS" if res.returncode == 0 else "FAIL"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): {res.distinct_states} distinct states "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if res.returncode != 0:
+                    failed = True
+                    print(res.output, file=sys.stderr)
+
+            print("=== TLC Negative Controls (fault-injected — must fail) ===")
+            for fut, expected_invs in neg_futs:
+                res = fut.result()
+                neg_results.append((res, expected_invs))
+                ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                status = "PASS (reproduced)" if ok else "FAIL (did not fail as expected)"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): violated={res.violated_invariant} "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if not ok:
+                    failed = True
+                    print(res.output, file=sys.stderr)
+
+            print("=== TLC Reachability Proofs (LegacyMode = FALSE — must witness target) ===")
+            for fut, expected_invs in reach_futs:
+                res = fut.result()
+                reach_results.append((res, expected_invs))
+                ok = res.returncode != 0 and (res.violated_invariant in expected_invs)
+                status = "PASS (reachable)" if ok else "FAIL (target unreachable)"
+                print(
+                    f"  [{status}] {res.module} ({res.cfg}): witnessed={res.violated_invariant} "
+                    f"in {res.elapsed_s:.2f}s"
+                )
+                if not ok:
+                    failed = True
+                    print(res.output, file=sys.stderr)
 
         total_elapsed = time.monotonic() - total_t0
         print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")
@@ -502,7 +626,9 @@ def main() -> int:
             return 1
 
     if not args.markers_only:
-        ledger_md = render_ledger(ew_tag, syn_tag, tiers, pos_results, neg_results, markers, accepted_gaps)
+        ledger_md = render_ledger(
+            ew_tag, syn_tag, tiers, pos_results, neg_results, reach_results, markers, accepted_gaps
+        )
         if args.write_ledger:
             LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
             LEDGER_PATH.write_text(ledger_md, encoding="utf-8")

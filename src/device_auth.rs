@@ -259,9 +259,27 @@ fn sanitize_user_code(raw: &str) -> String {
 ///
 /// `legal_footer` is [`crate::oidc::legal_footer_html`] for this deployment
 /// (empty when no terms or privacy policy are configured).
+#[cfg(test)]
 pub fn device_page(query: DevicePageQuery, base_url: &str, legal_footer: &str) -> Html<String> {
+    device_page_with_rp(query, base_url, legal_footer, false)
+}
+
+/// Serve the device approval HTML page with explicit two-RP toggle (`two_rp`).
+pub fn device_page_with_rp(
+    query: DevicePageQuery,
+    base_url: &str,
+    legal_footer: &str,
+    two_rp: bool,
+) -> Html<String> {
     let user_code = sanitize_user_code(query.user_code.as_deref().unwrap_or(""));
     let base = base_url.trim_end_matches('/');
+    let legacy_button = if two_rp {
+        r##"<button class="btn btn-secondary" id="btn-passkey-legacy" onclick="approvePasskey(false, true)" style="margin-top:8px;">
+          <span>Sign in with a passkey linked to a wallet</span>
+        </button>"##
+    } else {
+        ""
+    };
     let html = format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -273,7 +291,7 @@ pub fn device_page(query: DevicePageQuery, base_url: &str, legal_footer: &str) -
 <link href="https://api.fontshare.com/css?f[]=satoshi@300,400,500,700,900&display=swap" rel="stylesheet">
 <style>{css}</style>
 </head>
-<body data-user-code="{user_code}" data-base="{base}">
+<body data-user-code="{user_code}" data-base="{base}" data-two-rp="{two_rp}">
 <div class="login-page">
   <div class="ambient-glow"></div>
   <div class="login-card">
@@ -332,7 +350,16 @@ pub fn device_page(query: DevicePageQuery, base_url: &str, legal_footer: &str) -
           <span>Sign with passkey</span>
         </button>
 
+        {legacy_button}
+
         <p id="passkey-scope" class="hidden" style="font-size:13px;opacity:0.75;margin-top:8px;text-align:center;"></p>
+
+        <div id="passkey-second-assertion" class="hidden" style="margin-top:12px;text-align:center;">
+          <p style="font-size:13px;opacity:0.8;margin-bottom:8px;">Confirm your passkey to finish approving this device.</p>
+          <button type="button" class="btn btn-primary" id="btn-passkey-continue">
+            <span>Continue with passkey</span>
+          </button>
+        </div>
 
         <button class="btn btn-ghost btn-deny" onclick="denyDevice()">
           <span>Deny request</span>
@@ -364,6 +391,8 @@ pub fn device_page(query: DevicePageQuery, base_url: &str, legal_footer: &str) -
         js = DEVICE_PAGE_JS,
         user_code = user_code,
         base = base,
+        two_rp = two_rp,
+        legacy_button = legacy_button,
         legal_footer = legal_footer,
     );
     Html(html)
@@ -711,6 +740,9 @@ function renderExpectedAccount(info) {
   }
   const offered = !info || info.passkey_offered !== false;
   $('btn-passkey').classList.toggle('hidden', !offered);
+  const legBtn = $('btn-passkey-legacy');
+  if (legBtn) legBtn.classList.toggle('hidden', !offered);
+  if (!offered) hideSecondAssertion();
   $('passkey-divider').classList.toggle('hidden', !offered);
   // The account missing is a different fact from the account having no passkey.
   const missing = !!info && info.account_missing === true;
@@ -758,77 +790,138 @@ async function approveWallet() {
   }
 }
 
-async function approvePasskey(forceAll) {
+const TWO_RP = document.body.dataset.twoRp === 'true';
+
+function hideSecondAssertion() {
+  const wrap = $('passkey-second-assertion');
+  if (wrap) wrap.classList.add('hidden');
+  const btn = $('btn-passkey-continue');
+  if (btn) btn.onclick = null;
+}
+
+function decodeRequestOptions(raw) {
+  const pk = Object.assign({}, raw.publicKey);
+  pk.challenge = base64ToBuffer(pk.challenge);
+  if (pk.allowCredentials) {
+    pk.allowCredentials = pk.allowCredentials.map((c) => ({ ...c, id: base64ToBuffer(c.id) }));
+  }
+  return { publicKey: pk };
+}
+
+async function postDevicePasskeyFinish(sessionId, credential) {
+  return fetch(BASE + '/device/passkey/finish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      user_code: currentUserCode,
+      session_id: sessionId,
+      id: credential.id,
+      rawId: bufferToBase64(credential.rawId),
+      type: credential.type,
+      response: {
+        authenticatorData: bufferToBase64(credential.response.authenticatorData),
+        clientDataJSON: bufferToBase64(credential.response.clientDataJSON),
+        signature: bufferToBase64(credential.response.signature),
+        userHandle: credential.response.userHandle ? bufferToBase64(credential.response.userHandle) : null
+      }
+    })
+  });
+}
+
+async function handleDevicePasskeyFinishResponse(finishR, options, sessionId, useLegacy) {
+  if (finishR.ok) {
+    const data = await finishR.json().catch(() => ({}));
+    if (data && data.need_second_assertion === true && data.options) {
+      const wrap = $('passkey-second-assertion');
+      const btn = $('btn-passkey-continue');
+      if (wrap && btn) {
+        btn.onclick = () => continueDevicePasskeySecondAssertion(sessionId, data.options, useLegacy);
+        wrap.classList.remove('hidden');
+      }
+      return;
+    }
+    hideSecondAssertion();
+    showTerminal(data.status || 'approved', data.warning);
+    return;
+  }
+  hideSecondAssertion();
+  const errBody = await finishR.clone().json().catch(() => null);
+  if (errBody && errBody.error === 'unknown_credential') {
+    // Progressive enhancement: prune the stale passkey from the picker. Privacy-safe
+    // (only signals an id the client just presented), best-effort + feature-detected.
+    // Only on the legacy RP (the host of this page); never signal the unified RP.
+    try {
+      if (
+        window.PublicKeyCredential &&
+        typeof PublicKeyCredential.signalUnknownCredential === 'function' &&
+        options.publicKey.rpId &&
+        options.publicKey.rpId === window.location.hostname
+      ) {
+        await PublicKeyCredential.signalUnknownCredential({ rpId: options.publicKey.rpId, credentialId: errBody.credential_id });
+      }
+    } catch (e) { /* best-effort prune; ignore */ }
+    showStatus(errBody.message || 'This passkey is no longer valid. Remove it from your device settings or use another sign-in method.', true);
+  } else {
+    const t = await finishR.text();
+    showStatus(t || 'Passkey authentication failed.', true);
+  }
+}
+
+function handleDevicePasskeyCatch(e) {
+  // A cancelled / no-credential ceremony (NotAllowedError) is common when the
+  // scoped key lives on another device; steer to the escape hatch / wallet rather
+  // than a raw error string.
+  if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) {
+    showStatus('No passkey was used. Try "Use a different passkey" above, approve on another device, or sign with your wallet.', true);
+  } else {
+    showStatus('Passkey error: ' + (e.message || e), true);
+  }
+}
+
+async function continueDevicePasskeySecondAssertion(sessionId, rawSecondOptions, useLegacy) {
   hideStatus();
-  setBusy('btn-passkey', true, 'Authenticating...');
+  setBusy('btn-passkey-continue', true, 'Authenticating...');
+  try {
+    const options = decodeRequestOptions(rawSecondOptions);
+    const credential = await navigator.credentials.get({ publicKey: options.publicKey });
+    const finishR = await postDevicePasskeyFinish(sessionId, credential);
+    await handleDevicePasskeyFinishResponse(finishR, options, sessionId, useLegacy);
+  } catch (e) {
+    handleDevicePasskeyCatch(e);
+  } finally {
+    setBusy('btn-passkey-continue', false);
+  }
+}
+
+async function approvePasskey(forceAll, useLegacy) {
+  hideStatus();
+  hideSecondAssertion();
+  const legacy = !!(useLegacy && TWO_RP);
+  const busyId = legacy ? 'btn-passkey-legacy' : 'btn-passkey';
+  setBusy(busyId, true, 'Authenticating...');
   try {
     const startR = await fetch(BASE + '/device/passkey/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // `all:true` is the escape hatch: re-run usernameless (offer every key) even
       // when the siwx_user cookie scoped this picker to the approver's account.
-      body: JSON.stringify({ user_code: currentUserCode, all: !!forceAll })
+      body: JSON.stringify({ user_code: currentUserCode, all: !!forceAll, legacy })
     });
     if (!startR.ok) { showStatus('Failed to start passkey authentication.', true); return; }
-    const options = await startR.json();
+    const startData = await startR.json();
     // Identity-scoped picker: when the server recognises the approver's account it
     // returns `detected_mxid` and an allowCredentials limited to that account's keys.
     // Surface "use a different passkey" so approving as another account is possible.
-    renderPasskeyScope(forceAll ? null : options.detected_mxid);
-    options.publicKey.challenge = base64ToBuffer(options.publicKey.challenge);
-    // The server may return a scoped allowCredentials (the approver's keys) or an
-    // empty list (usernameless/discoverable). An empty/absent list is a no-op here,
-    // not an error.
-    if (options.publicKey.allowCredentials) {
-      options.publicKey.allowCredentials = options.publicKey.allowCredentials.map((c) => ({ ...c, id: base64ToBuffer(c.id) }));
-    }
+    renderPasskeyScope(forceAll ? null : startData.detected_mxid, legacy);
+    const sessionId = startData.session_id || ('device_passkey_' + currentUserCode);
+    const options = decodeRequestOptions(startData);
     const credential = await navigator.credentials.get({ publicKey: options.publicKey });
-    const finishR = await fetch(BASE + '/device/passkey/finish', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_code: currentUserCode,
-        id: credential.id,
-        rawId: bufferToBase64(credential.rawId),
-        type: credential.type,
-        response: {
-          authenticatorData: bufferToBase64(credential.response.authenticatorData),
-          clientDataJSON: bufferToBase64(credential.response.clientDataJSON),
-          signature: bufferToBase64(credential.response.signature),
-          userHandle: credential.response.userHandle ? bufferToBase64(credential.response.userHandle) : null
-        }
-      })
-    });
-    if (finishR.ok) {
-      const data = await finishR.json().catch(() => ({}));
-      showTerminal(data.status || 'approved', data.warning);
-    } else {
-      const errBody = await finishR.clone().json().catch(() => null);
-      if (errBody && errBody.error === 'unknown_credential') {
-        // Progressive enhancement: prune the stale passkey from the picker. Privacy-safe
-        // (only signals an id the client just presented), best-effort + feature-detected.
-        try {
-          if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === 'function' && options.publicKey.rpId) {
-            await PublicKeyCredential.signalUnknownCredential({ rpId: options.publicKey.rpId, credentialId: errBody.credential_id });
-          }
-        } catch (e) { /* best-effort prune; ignore */ }
-        showStatus(errBody.message || 'This passkey is no longer valid. Remove it from your device settings or use another sign-in method.', true);
-      } else {
-        const t = await finishR.text();
-        showStatus(t || 'Passkey authentication failed.', true);
-      }
-    }
+    const finishR = await postDevicePasskeyFinish(sessionId, credential);
+    await handleDevicePasskeyFinishResponse(finishR, options, sessionId, legacy);
   } catch (e) {
-    // A cancelled / no-credential ceremony (NotAllowedError) is common when the
-    // scoped key lives on another device; steer to the escape hatch / wallet rather
-    // than a raw error string.
-    if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) {
-      showStatus('No passkey was used. Try "Use a different passkey" above, approve on another device, or sign with your wallet.', true);
-    } else {
-      showStatus('Passkey error: ' + (e.message || e), true);
-    }
+    handleDevicePasskeyCatch(e);
   } finally {
-    setBusy('btn-passkey', false);
+    setBusy(busyId, false);
   }
 }
 
@@ -836,7 +929,7 @@ async function approvePasskey(forceAll) {
 // picker is identity-scoped (detected_mxid present), or hide it (usernameless). The
 // mxid is set via textContent (never innerHTML), and the link is styled inline so it
 // does not depend on a page-specific CSS class.
-function renderPasskeyScope(mxid) {
+function renderPasskeyScope(mxid, useLegacy) {
   const el = $('passkey-scope');
   if (!el) return;
   el.textContent = '';
@@ -847,7 +940,7 @@ function renderPasskeyScope(mxid) {
   btn.id = 'passkey-escape';
   btn.textContent = 'Use a different passkey';
   btn.style.cssText = 'background:none;border:none;padding:0;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;';
-  btn.onclick = () => approvePasskey(true);
+  btn.onclick = () => approvePasskey(true, !!useLegacy);
   el.appendChild(btn);
   el.classList.remove('hidden');
 }
@@ -915,14 +1008,16 @@ function setBusy(id, busy, label) {
   const el = $(id);
   if (!el) return;
   el.disabled = !!busy;
-  if (label !== undefined) {
-    if (busy) {
-      if (!el.dataset.origLabel) el.dataset.origLabel = el.querySelector('span').textContent;
-      el.querySelector('span').textContent = label;
-    } else if (el.dataset.origLabel) {
-      el.querySelector('span').textContent = el.dataset.origLabel;
-      delete el.dataset.origLabel;
+  const span = el.querySelector('span');
+  if (!span) return;
+  if (busy) {
+    if (label !== undefined) {
+      if (!el.dataset.origLabel) el.dataset.origLabel = span.textContent;
+      span.textContent = label;
     }
+  } else if (el.dataset.origLabel) {
+    span.textContent = el.dataset.origLabel;
+    delete el.dataset.origLabel;
   }
 }
 
@@ -1090,11 +1185,25 @@ const NEGATIVE_OFFER_TTL_SECS: u64 = 60;
 /// about its passkeys is computed once per code and kept in `device_passkey_offer/…`
 /// (not in the code's entry, which an approval rewrites), and the credential scan behind
 /// it is bounded per account.
+#[cfg(test)]
 pub async fn device_lookup(
     redis: &RedisClient,
     synapse: Option<&SynapseClient>,
     server_name: Option<&str>,
     user_code: &str,
+) -> Result<DeviceVerifyResponse, CustomError> {
+    device_lookup_with_rp(redis, synapse, server_name, user_code, false).await
+}
+
+/// [`device_lookup`] with two-RP awareness: when `two_rp` is true, an existing
+/// account is never hidden behind `NoPasskey` just because Redis holds no
+/// legacy credential (store-free unified passkeys live in the authenticator).
+pub async fn device_lookup_with_rp(
+    redis: &RedisClient,
+    synapse: Option<&SynapseClient>,
+    server_name: Option<&str>,
+    user_code: &str,
+    two_rp: bool,
 ) -> Result<DeviceVerifyResponse, CustomError> {
     let entry = device_verify(redis, user_code).await?;
     let Some(expected) = entry.expected_mxid else {
@@ -1105,8 +1214,10 @@ pub async fn device_lookup(
         });
     };
     let key = format!(
-        "{}/{}",
-        KV_DEVICE_PASSKEY_OFFER_PREFIX, entry.user_code_digest
+        "{}/{}{}",
+        KV_DEVICE_PASSKEY_OFFER_PREFIX,
+        entry.user_code_digest,
+        if two_rp { ":two_rp" } else { "" }
     );
     let stored = match redis.get_raw(&key).await {
         Ok(stored) => stored.as_deref().and_then(PasskeyOffer::parse),
@@ -1116,9 +1227,12 @@ pub async fn device_lookup(
         }
     };
     let offer = match stored {
+        Some(PasskeyOffer::NoPasskey) if two_rp => PasskeyOffer::Offered,
         Some(offer) => offer,
         None => {
-            match expected_account_passkey_offer(redis, synapse, server_name, &expected).await {
+            match expected_account_passkey_offer(redis, synapse, server_name, &expected, two_rp)
+                .await
+            {
                 Some(offer) => {
                     if let Err(e) = redis
                         .set_ex_raw(&key, offer.as_str(), offer.ttl_secs())
@@ -1150,14 +1264,15 @@ pub async fn device_lookup(
 /// It decides only whether the page shows the passkey button, never whether an
 /// approval is accepted ([`check_expected_account`] does that). So it answers
 /// `NoAccount` or `NoPasskey` only when that is known: the account does not exist, or it
-/// has an attested DID and no passkey for it. When it cannot tell (no homeserver, an
-/// upstream fault, no attested DID) it answers `None` or `Offered`, so a person is never
-/// steered away from a passkey that works; `None` is never kept.
+/// has an attested DID and (in single-RP mode) no passkey for it. In two-RP mode,
+/// store-free unified passkeys live in the authenticator rather than Redis, so an
+/// existing account stays `Offered`.
 async fn expected_account_passkey_offer(
     redis: &RedisClient,
     synapse: Option<&SynapseClient>,
     server_name: Option<&str>,
     mxid: &str,
+    two_rp: bool,
 ) -> Option<PasskeyOffer> {
     let (Some(synapse), Some(server_name)) = (synapse, server_name) else {
         return None;
@@ -1167,6 +1282,9 @@ async fn expected_account_passkey_offer(
         .ok()?;
     if !resolved.exists {
         return Some(PasskeyOffer::NoAccount);
+    }
+    if two_rp {
+        return Some(PasskeyOffer::Offered);
     }
     let did = match resolved.did {
         Some(did) if resolved.attested => did,
@@ -1436,6 +1554,9 @@ pub async fn device_approve_passkey(
     if entry.status != DeviceCodeStatus::Pending {
         return Err(CustomError::BadRequest("Code already used".to_string()));
     }
+
+    // M6: a guest DID never approves a device.
+    crate::oidc::refuse_guest_did(db_client, verified_did).await?;
 
     // As in device_approve: only the account the request names may approve it. The
     // passkey's identity is the one a link makes it, so a linked passkey approves
@@ -2272,5 +2393,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn device_page_two_rp_gating_and_grok_d2_guards() {
+        let q = || DevicePageQuery {
+            user_code: Some("ABC-DEF".to_string()),
+        };
+        let single = device_page_with_rp(q(), "https://siwx.example.com", "", false).0;
+        assert!(single.contains(r#"data-two-rp="false""#));
+        assert!(!single.contains(r#"id="btn-passkey-legacy""#));
+
+        let two_rp = device_page_with_rp(q(), "https://siwx.example.com", "", true).0;
+        assert!(two_rp.contains(r#"data-two-rp="true""#));
+        assert!(two_rp.contains(r#"id="btn-passkey-legacy""#));
+        assert!(two_rp.contains(r#"id="btn-passkey-continue""#));
+        assert!(two_rp.contains("data.need_second_assertion === true"));
+        assert!(two_rp.contains("options.publicKey.rpId === window.location.hostname"));
+        assert!(two_rp.contains("approvePasskey(true, !!useLegacy)"));
+    }
+
+    #[tokio::test]
+    async fn device_lookup_with_rp_keeps_passkey_offered_in_two_rp_mode_without_redis_credentials()
+    {
+        use crate::localpart::resolve_identity_tests::spawn_mock_synapse_with_did_fields;
+        use std::collections::{HashMap, HashSet};
+
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let did = format!("did:key:zTwoRpDevice{}", uuid::Uuid::new_v4().simple());
+        let localpart = siwx_oidc::mxid::localpart_for(&did);
+        let mxid = format!("@{localpart}:example.org");
+        let (synapse, handle) = spawn_mock_synapse_with_did_fields(
+            HashSet::from([localpart]),
+            HashMap::from([(
+                mxid.clone(),
+                serde_json::json!({ "did": did, "proof": "eyJhbGciOiJFUzI1NiJ9.e30.sig" }),
+            )]),
+        )
+        .await;
+        let client_id = device_client(&db).await;
+        let issued = device_authorization(
+            &hint_config(),
+            &db,
+            DeviceAuthRequest {
+                client_id: client_id.clone(),
+                scope: None,
+                login_hint: Some(format!("mxid:{mxid}")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let two_rp = device_lookup_with_rp(
+            &db,
+            Some(&synapse),
+            Some("example.org"),
+            &issued.user_code,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(two_rp.expected_account.as_deref(), Some(mxid.as_str()));
+        assert!(
+            two_rp.passkey_offered,
+            "two-RP mode must keep passkey offered even with zero stored Redis credentials"
+        );
+        assert!(!two_rp.account_missing);
+        let (_, two_rp_entry) = db
+            .get_device_code_by_user_code(&issued.user_code)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_offer_key = format!(
+            "{}/{}",
+            KV_DEVICE_PASSKEY_OFFER_PREFIX, two_rp_entry.user_code_digest
+        );
+        assert!(
+            db.get_raw(&legacy_offer_key).await.unwrap().is_none(),
+            "two-RP lookup must not populate the single-RP cache key"
+        );
+
+        // Missing account still reports account_missing = true even in two-RP mode.
+        let missing_issued = device_authorization(
+            &hint_config(),
+            &db,
+            DeviceAuthRequest {
+                client_id,
+                scope: None,
+                login_hint: Some("mxid:@missing-two-rp:example.org".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let missing = device_lookup_with_rp(
+            &db,
+            Some(&synapse),
+            Some("example.org"),
+            &missing_issued.user_code,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!missing.passkey_offered);
+        assert!(missing.account_missing);
+
+        handle.abort();
     }
 }

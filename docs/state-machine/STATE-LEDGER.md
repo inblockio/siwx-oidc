@@ -6,10 +6,10 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 
 ## Pinned Verification Boundary
 
-- **TLC toolchain:** `tla2tools.jar` `v1.8.0` (`sha256:28db9aefb82351b7...`)
+- **TLC toolchain:** `tla2tools.jar` `v1.7.4` (`sha256:936a262061c91469...`)
 - **Element Web tag:** `v1.12.35`
 - **Synapse tag:** `v1.165.0`
-- **Canonical states:** 42 total (28 `OWNED`, 11 `OBSERVED`, 3 `OUT`)
+- **Canonical states:** 53 total (39 `OWNED`, 11 `OBSERVED`, 3 `OUT`)
 
 ## Formal Model Check Results (Positive Models — All Must Pass)
 
@@ -19,9 +19,10 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `MC_GrantDevice.cfg` | SM4 OAuth code, Lua grant rotation & SS4 device lifecycle | 61 | PASS |
 | `CryptoResetQR.tla` | `MC_CryptoResetQR.cfg` | SM3+SM5 Cross-signing, 4S tombstone, reset & QR linking | 130 | PASS |
 | `ClientWindow.tla` | `MC_ClientWindow.cfg` | SM6 Client modal stack, popup, OS overlays & busy timeout | 2040 | PASS |
-| `SystemFlow.tla` | `SystemFlow.cfg` | End-to-end synchronized composition & AlwaysRecoverable | 41 | PASS |
+| `SessionDetails.tla` | `MC_SessionDetails.cfg` | SM7 /account session details, dual-RP passkey re-auth & navigation | 16540 | PASS |
+| `SystemFlow.tla` | `SystemFlow.cfg` | End-to-end synchronized composition & AlwaysRecoverable | 51 | PASS |
 
-## Negative-Control Bug Reproductions (LegacyMode = TRUE — All Must Fail)
+## Negative-Control Bug Reproductions (Fault-Injected — All Must Fail)
 
 | Module | Config | Expected Failure | Violated Invariant | Result |
 |---|---|---|---|---|
@@ -29,11 +30,20 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `GrantDevice.tla` | `Legacy_LiveNoDev.cfg` | Reproduces OS.live-nodev warn-only upsert_device failure | `NoGrantWithoutDevice` | PASS (reproduced) |
 | `CryptoResetQR.tla` | `Legacy_HalfReset.cfg` | Reproduces 2026-12-01 half-reset silent success / QR orphan / U3' / tombstone bugs | `CryptoInvariants` | PASS (reproduced) |
 | `ClientWindow.tla` | `Legacy_WindowWedge.cfg` | Reproduces stacked-modal occlusion and Phase.Busy timeout wedge | `WindowInvariants` | PASS (reproduced) |
+| `SessionDetails.tla` | `Legacy_AccountWrongRpId.cfg` | Reproduces 5bb8957 /account host-RP passkey locking out UnifiedOnly keys | `UnifiedKeyReachableInTwoRp` | PASS (reproduced) |
+| `SessionDetails.tla` | `Legacy_AccountPrunesUnifiedRp.cfg` | Reproduces unguarded signalUnknownCredential pruning Unified RP keys | `NoSignalUnknownOnUnifiedRp` | PASS (reproduced) |
 | `SystemFlow.tla` | `SystemFlow_LegacyBugRepro.cfg` | Reproduces cross-layer half-reset escape into shell & orphan QR device | `CrossLayerShellConsistent` | PASS (reproduced) |
+
+## Reachability Proofs (LegacyMode = FALSE — Counterexample Proves Reachability)
+
+| Module | Config | Target State Proven Reachable | Witnessed Negation | Result |
+|---|---|---|---|---|
+| `SessionDetails.tla` | `Reach_TwoRpUnified1Tap.cfg` | 1-tap TwoRp + UnifiedOnly reaches Authed & DeviceView | `NotTwoRpUnified1TapAuthed` | PASS (reachable) |
+| `SessionDetails.tla` | `Reach_TwoRpUnified2Tap.cfg` | 2-tap TwoRp + UnifiedOnly (NeedSecondAssertion -> UserClick -> Authed) reaches DeviceView | `NotTwoRpUnified2TapAuthed` | PASS (reachable) |
 
 ## Coverage Summary
 
-- **OWNED (`siwx-oidc`):** 28/28 states with `mode="asserted"` test markers
+- **OWNED (`siwx-oidc`):** 39/39 states with `mode="asserted"` test markers
 - **OBSERVED (`Element Web` / `Synapse` boundary):** 11/11 states with `mode="asserted"` E2E markers
 - **OUT (explicitly accepted gaps):** 3/3 documented in `spec/tla/accepted_gaps.json`
 
@@ -61,6 +71,17 @@ Machine-generated proof and test-coverage ledger tying the TLA+ formal specifica
 | `OWNED_ACCT_RESET_UNCONFIRMED` | `OWNED` | `asserted` | `rust:account` |
 | `OWNED_ACCT_DEACTIVATED` | `OWNED` | `asserted` | `rust:account` |
 | `OWNED_ACCT_ERASED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_UNIFIED_START` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_NEED_SECOND_ASSERTION` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PASSKEY_LEGACY_FALLBACK` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_MENU` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_PROFILE` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICES_LIST` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_VIEW` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_DELETE_CONFIRM` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_DEVICE_DELETED` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SIGNED_OUT` | `OWNED` | `asserted` | `rust:account` |
+| `OWNED_ACCT_SESSION_EXPIRED_401` | `OWNED` | `asserted` | `rust:account` |
 | `OWNED_GRANT_CODE_PEEKED_FAULT` | `OWNED` | `asserted` | `rust:oidc` |
 | `OWNED_GRANT_ACTIVE` | `OWNED` | `asserted` | `rust:grant` |
 | `OWNED_GRANT_ROTATED_REPLAYABLE` | `OWNED` | `asserted` | `rust:grant` |
