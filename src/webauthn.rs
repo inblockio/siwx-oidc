@@ -785,11 +785,6 @@ pub async fn authenticate_start_with_hint(
             unified_request_options(&unified.rp_id, &fresh_challenge(), &[])?
         }
         _ => {
-            // Clear any prior unified Tap 1 pending state when restarting on legacy RP
-            // with the same session_id (e.g. /device or /webauthn/authenticate).
-            let _ = redis
-                .take_ceremony_state(Ceremony::Unified, session_id)
-                .await;
             let (rcr, _auth_state) = dispatch
                 .legacy_webauthn
                 .start_discoverable_authentication()
@@ -858,6 +853,13 @@ pub async fn authenticate_start_with_hint(
             CHALLENGE_TTL,
         )
         .await?;
+    if legacy_arm {
+        // Clear any prior unified Tap 1 pending state when restarting on legacy RP
+        // with the same session_id (e.g. /device or /webauthn/authenticate).
+        let _ = redis
+            .take_ceremony_state(Ceremony::Unified, session_id)
+            .await;
+    }
 
     info!(
         "webauthn authenticate_start: session={}",

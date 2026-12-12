@@ -14,6 +14,8 @@
   --accent-strong: #EF5402;
   --accent-deep: #D4570F;
   --danger: #dc2626;
+  --danger-btn-bg: #dc2626;
+  --danger-btn-hover: #b91c1c;
   --danger-bg: rgba(220,38,38,0.06);
   --danger-border: rgba(220,38,38,0.22);
   --selected-bg: rgba(232,97,26,0.10);
@@ -34,6 +36,8 @@
     --border-strong: rgba(255,255,255,0.18);
     --divider-line: rgba(255,255,255,0.12);
     --danger: #f87171;
+    --danger-btn-bg: #b91c1c;
+    --danger-btn-hover: #991b1b;
     --danger-bg: rgba(248,113,113,0.12);
     --danger-border: rgba(248,113,113,0.32);
     --selected-bg: rgba(232,97,26,0.20);
@@ -407,12 +411,12 @@ input:focus-visible {
 }
 .confirm-label input { width: 16px; height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: var(--danger); }
 .btn-danger {
-  background: var(--danger);
+  background: var(--danger-btn-bg);
   color: #fff;
   text-decoration: none;
   margin-top: 12px;
 }
-.btn-danger:not(:disabled):hover { background: #b91c1c; transform: translateY(-1px); }
+.btn-danger:not(:disabled):hover { background: var(--danger-btn-hover); transform: translateY(-1px); }
 .btn-secondary[href] { text-decoration: none; }
 .device-list { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; text-align: left; }
 .device-row {

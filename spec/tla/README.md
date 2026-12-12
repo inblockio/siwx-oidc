@@ -5,7 +5,7 @@ covering the full login, passkey/wallet ceremony, OAuth grant & Synapse device l
 cross-signing/4S/QR reset flow, and Element Web window/modal/popup/busy-overlay exclusivity.
 
 Every module carries Snowcat `\* @type:` comments for future Apalache compatibility while keeping
-CI fast and deterministic on TLC (`tla2tools.jar` `v1.8.0`, `< 60 s`).
+CI fast and deterministic on TLC (`tla2tools.jar` `v1.7.4`, `< 60 s`).
 
 ## Modules
 
@@ -21,7 +21,7 @@ CI fast and deterministic on TLC (`tla2tools.jar` `v1.8.0`, `< 60 s`).
 
 ## Running locally
 
-Download pinned `tla2tools.jar` `v1.8.0` (`sha256:28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`)
+Download pinned `tla2tools.jar` `v1.7.4` (`sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)
 and run:
 
 ```bash

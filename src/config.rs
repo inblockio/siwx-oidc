@@ -714,41 +714,49 @@ impl Config {
     pub fn validated_account_return_origins(&self) -> Result<Vec<String>, String> {
         let base_is_localhost = matches!(self.base_url.host_str(), Some("localhost" | "127.0.0.1"));
         let mut out = Vec::with_capacity(self.account_return_origins.len());
-        for raw in &self.account_return_origins {
+        for (idx, raw) in self.account_return_origins.iter().enumerate() {
+            let entry_num = idx + 1;
             if raw.is_empty() || raw.trim() != raw {
                 return Err(format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     entry {raw:?} must be a non-empty origin without leading or trailing whitespace"
+                     entry #{entry_num} must be a non-empty origin without leading or trailing whitespace"
                 ));
             }
-            if raw.ends_with('/') || raw.contains('?') || raw.contains('#') {
+            // Check raw authority termination before Url::parse normalizes dot-segments (e.g. `/.`).
+            if raw.ends_with('/')
+                || raw.contains('?')
+                || raw.contains('#')
+                || raw
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| rest.contains('/'))
+            {
                 return Err(format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     entry {raw:?} must be an exact origin (scheme://host[:port]) with no path, query, fragment, or trailing slash"
+                     entry #{entry_num} must be an exact origin (scheme://host[:port]) with no path, query, fragment, or trailing slash"
                 ));
             }
-            let url = Url::parse(raw).map_err(|e| {
+            let url = Url::parse(raw).map_err(|_| {
                 format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     invalid origin {raw:?}: {e}"
+                     entry #{entry_num} is not a valid origin URL"
                 )
             })?;
             if !url.username().is_empty() || url.password().is_some() || url.path() != "/" {
                 return Err(format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     entry {raw:?} must not contain userinfo or a path"
+                     entry #{entry_num} must not contain userinfo or a path"
                 ));
             }
             let host = url.host_str().ok_or_else(|| {
                 format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     entry {raw:?} must have a host"
+                     entry #{entry_num} must have a host"
                 )
             })?;
             if host.contains('*') {
                 return Err(format!(
                     "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                     wildcard host in {raw:?} is not permitted; list exact origins"
+                     entry #{entry_num} must not use a wildcard host; list exact origins"
                 ));
             }
             match url.scheme() {
@@ -757,14 +765,14 @@ impl Config {
                     if !base_is_localhost || !matches!(host, "localhost" | "127.0.0.1") {
                         return Err(format!(
                             "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                             http origin {raw:?} is allowed only for localhost/127.0.0.1 when base_url is localhost"
+                             entry #{entry_num} uses http, which is allowed only for localhost/127.0.0.1 when base_url is localhost"
                         ));
                     }
                 }
-                other => {
+                _ => {
                     return Err(format!(
                         "account_return_origins (SIWXOIDC_ACCOUNT_RETURN_ORIGINS): \
-                         unsupported scheme {other:?} in {raw:?}; expected https"
+                         entry #{entry_num} uses an unsupported scheme; expected https"
                     ));
                 }
             }
@@ -2228,10 +2236,12 @@ mod tests {
 
             for bad in [
                 "https://element.example.org/",
+                "https://a.example/.",
                 "https://element.example.org/app",
                 "https://element.example.org?next=/",
                 "https://element.example.org#frag",
-                "https://user:pass@element.example.org",
+                "https://user:supersecretpass@element.example.org",
+                "supersecretscheme:supersecretpass@element.example.org",
                 "https://*.example.org",
                 "http://element.example.org",
                 "http://localhost:8080",
@@ -2240,9 +2250,16 @@ mod tests {
             ] {
                 let mut c = cfg.clone();
                 c.account_return_origins = vec![bad.to_string()];
-                assert!(
-                    c.validated_account_return_origins().is_err(),
+                let err = c.validated_account_return_origins().expect_err(&format!(
                     "must reject {bad:?} when base_url is https://id.example.org"
+                ));
+                assert!(err.contains("entry #1"), "missing 1-based index: {err}");
+                assert!(
+                    !err.contains("supersecretpass")
+                        && !err.contains("supersecretscheme")
+                        && !err.contains("element.example.org")
+                        && !err.contains("a.example"),
+                    "validation error leaked raw origin/userinfo: {err}"
                 );
             }
 

@@ -1602,6 +1602,15 @@ async fn account_passkey_start_handler(
     // `/account/passkey/finish` enforce account ownership. Degrade open: absent/forged/
     // expired cookie or the `{"all":true}` escape hatch -> None -> usernameless.
     let scope_did = user_session_scope_did(&state.redis_client, &cookies, force_all).await;
+    let rcr = wa::authenticate_start(
+        &state.rp_dispatch,
+        &state.redis_client,
+        &session_id,
+        scope_did.as_deref(),
+        legacy,
+    )
+    .await?;
+    account::bind_passkey_ceremony(&state.redis_client, &session_id, action, device_id).await?;
     if state.rp_dispatch.unified.is_some() {
         let marker = if legacy {
             siwx_oidc::state::CanonicalState::OwnedAcctPasskeyLegacyFallback
@@ -1614,15 +1623,6 @@ async fn account_passkey_start_handler(
             siwx_oidc::state::MarkerMode::Asserted,
         );
     }
-    let rcr = wa::authenticate_start(
-        &state.rp_dispatch,
-        &state.redis_client,
-        &session_id,
-        scope_did.as_deref(),
-        legacy,
-    )
-    .await?;
-    account::bind_passkey_ceremony(&state.redis_client, &session_id, action, device_id).await?;
     let mut value = serde_json::to_value(&rcr)
         .map_err(|e| anyhow::anyhow!("Failed to serialize challenge: {}", e))?;
     value["session_id"] = serde_json::json!(session_id);

@@ -1008,14 +1008,16 @@ function setBusy(id, busy, label) {
   const el = $(id);
   if (!el) return;
   el.disabled = !!busy;
-  if (label !== undefined) {
-    if (busy) {
-      if (!el.dataset.origLabel) el.dataset.origLabel = el.querySelector('span').textContent;
-      el.querySelector('span').textContent = label;
-    } else if (el.dataset.origLabel) {
-      el.querySelector('span').textContent = el.dataset.origLabel;
-      delete el.dataset.origLabel;
+  const span = el.querySelector('span');
+  if (!span) return;
+  if (busy) {
+    if (label !== undefined) {
+      if (!el.dataset.origLabel) el.dataset.origLabel = span.textContent;
+      span.textContent = label;
     }
+  } else if (el.dataset.origLabel) {
+    span.textContent = el.dataset.origLabel;
+    delete el.dataset.origLabel;
   }
 }
 
@@ -1212,8 +1214,10 @@ pub async fn device_lookup_with_rp(
         });
     };
     let key = format!(
-        "{}/{}",
-        KV_DEVICE_PASSKEY_OFFER_PREFIX, entry.user_code_digest
+        "{}/{}{}",
+        KV_DEVICE_PASSKEY_OFFER_PREFIX,
+        entry.user_code_digest,
+        if two_rp { ":two_rp" } else { "" }
     );
     let stored = match redis.get_raw(&key).await {
         Ok(stored) => stored.as_deref().and_then(PasskeyOffer::parse),
@@ -2457,6 +2461,19 @@ mod tests {
             "two-RP mode must keep passkey offered even with zero stored Redis credentials"
         );
         assert!(!two_rp.account_missing);
+        let (_, two_rp_entry) = db
+            .get_device_code_by_user_code(&issued.user_code)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_offer_key = format!(
+            "{}/{}",
+            KV_DEVICE_PASSKEY_OFFER_PREFIX, two_rp_entry.user_code_digest
+        );
+        assert!(
+            db.get_raw(&legacy_offer_key).await.unwrap().is_none(),
+            "two-RP lookup must not populate the single-RP cache key"
+        );
 
         // Missing account still reports account_missing = true even in two-RP mode.
         let missing_issued = device_authorization(

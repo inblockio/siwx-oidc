@@ -11,6 +11,14 @@ let CURRENT_DEVICE_ID = INITIAL_DEVICE_ID;
 let AUTHED = document.body.dataset.authenticated === 'true';
 let CSRF = document.body.dataset.csrf || '';
 let ACTION_SEQ = 0;
+let AUTO_CLOSE_TIMER = null;
+
+function clearAutoCloseTimer() {
+  if (AUTO_CLOSE_TIMER !== null) {
+    clearTimeout(AUTO_CLOSE_TIMER);
+    AUTO_CLOSE_TIMER = null;
+  }
+}
 
 const DELETED_DEVICE_IDS = new Set();
 const KNOWN_DEVICE_NAMES = Object.create(null);
@@ -279,6 +287,7 @@ function authButtonsHtml(disabled) {
 
 function renderAuthGate(action, deviceId, statusMessage, phaseOverride) {
   ACTION_SEQ += 1;
+  clearAutoCloseTimer();
   CURRENT_ACTION = action || '';
   CURRENT_DEVICE_ID = deviceId || '';
   updateDocumentTitle(CURRENT_ACTION);
@@ -372,6 +381,7 @@ function renderAuthGate(action, deviceId, statusMessage, phaseOverride) {
 // -- Navigation State Machine ------------------------------------------------
 
 async function navigateView(action, deviceId, opts) {
+  clearAutoCloseTimer();
   opts = opts || {};
   const historyMode = opts.historyMode || 'push';
   const nextAction = action || '';
@@ -530,16 +540,20 @@ async function authWallet() {
   hideSecondAssertion();
   const cb = $('confirm-deactivate') || $('confirm-erase');
   if (cb && !cb.checked) return;
+  const seq = ++ACTION_SEQ;
   setBusy('btn-wallet', true, 'Requesting signature...');
   try {
     if (!window.ethereum) { showStatus('No wallet detected. Install MetaMask or another EIP-1193 wallet.'); return; }
     const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    if (seq !== ACTION_SEQ) return;
     const address = accounts[0];
     const did = 'did:pkh:eip155:1:' + address;
     const domain = new URL(BASE).hostname;
     const nr = await fetch(BASE + '/account/nonce?action=' + encodeURIComponent(CURRENT_ACTION));
-    if (!nr.ok) { const t = await nr.text(); showStatus(t || 'Could not start the action.'); return; }
+    if (seq !== ACTION_SEQ) return;
+    if (!nr.ok) { const t = await nr.text(); if (seq === ACTION_SEQ) showStatus(t || 'Could not start the action.'); return; }
     const np = await nr.json();
+    if (seq !== ACTION_SEQ) return;
     const issuedAt = new Date().toISOString();
     let message = domain + ' wants you to sign in with your Ethereum account:\n' +
       address + '\n\nConfirm account action.\n\nURI: ' + BASE + '\nVersion: 1\nChain ID: 1\n' +
@@ -549,6 +563,7 @@ async function authWallet() {
       for (const r of np.resources) message += '\n- ' + r;
     }
     const signature = await window.ethereum.request({ method: 'personal_sign', params: [message, address] });
+    if (seq !== ACTION_SEQ) return;
     const r = await fetch(BASE + '/account/wallet', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -562,17 +577,19 @@ async function authWallet() {
     });
     if (r.ok) {
       const data = await r.json();
-      ACTION_SEQ += 1;
       AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
+      if (seq !== ACTION_SEQ) return;
       renderOutcome(data);
     } else {
+      if (seq !== ACTION_SEQ) return;
       const t = await r.text();
+      if (seq !== ACTION_SEQ) return;
       showStatus(t || 'Action failed.');
     }
   } catch (e) {
-    showStatus('Wallet error: ' + (e.message || e));
+    if (seq === ACTION_SEQ) showStatus('Wallet error: ' + (e.message || e));
   } finally {
-    setBusy('btn-wallet', false);
+    if (seq === ACTION_SEQ) setBusy('btn-wallet', false);
   }
 }
 
@@ -613,10 +630,11 @@ async function postPasskeyFinish(sessionId, credential) {
   });
 }
 
-async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy) {
+async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy, seq) {
   if (finishR.ok) {
     const data = await finishR.json();
     if (data && data.need_second_assertion === true && data.options) {
+      if (seq !== ACTION_SEQ) return;
       const wrap = $('passkey-second-step');
       const btn = $('btn-passkey-continue');
       if (wrap && btn) {
@@ -627,14 +645,16 @@ async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegac
       }
       return;
     }
-    hideSecondAssertion();
-    ACTION_SEQ += 1;
     AUTHED = true; syncSignOut(); if (data.csrf) CSRF = data.csrf;
+    if (seq !== ACTION_SEQ) return;
+    hideSecondAssertion();
     renderOutcome(data);
     return;
   }
+  if (seq !== ACTION_SEQ) return;
   hideSecondAssertion();
   const errBody = await finishR.clone().json().catch(() => null);
+  if (seq !== ACTION_SEQ) return;
   if (errBody && errBody.error === 'unknown_credential') {
     // Only on the legacy RP (the host of this page); never signal the unified RP.
     try {
@@ -650,9 +670,11 @@ async function handlePasskeyFinishResponse(finishR, options, sessionId, useLegac
         });
       }
     } catch (e) { /* best-effort prune; ignore */ }
+    if (seq !== ACTION_SEQ) return;
     showStatus(errBody.message || 'This passkey is no longer valid. Remove it from your device settings or use another sign-in method.');
   } else {
     const t = await finishR.text();
+    if (seq !== ACTION_SEQ) return;
     showStatus(t || 'Passkey authentication failed.');
   }
 }
@@ -674,16 +696,18 @@ async function continuePasskeySecondAssertion(sessionId, rawSecondOptions, useLe
   hideStatus();
   const cb = $('confirm-deactivate') || $('confirm-erase');
   if (cb && !cb.checked) return;
+  const seq = ++ACTION_SEQ;
   setBusy('btn-passkey-continue', true, 'Authenticating...');
   try {
     const options = decodeRequestOptions(rawSecondOptions);
     const credential = await navigator.credentials.get({ publicKey: options.publicKey });
+    if (seq !== ACTION_SEQ) return;
     const finishR = await postPasskeyFinish(sessionId, credential);
-    await handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy);
+    await handlePasskeyFinishResponse(finishR, options, sessionId, useLegacy, seq);
   } catch (e) {
-    handlePasskeyCatch(e);
+    if (seq === ACTION_SEQ) handlePasskeyCatch(e);
   } finally {
-    setBusy('btn-passkey-continue', false);
+    if (seq === ACTION_SEQ) setBusy('btn-passkey-continue', false);
   }
 }
 
@@ -692,6 +716,7 @@ async function authPasskey(forceAll, useLegacy) {
   hideSecondAssertion();
   const cb = $('confirm-deactivate') || $('confirm-erase');
   if (cb && !cb.checked) return;
+  const seq = ++ACTION_SEQ;
   const legacy = !!(useLegacy && TWO_RP);
   const busyId = legacy ? 'btn-passkey-legacy' : 'btn-passkey';
   setBusy(busyId, true, 'Authenticating...');
@@ -706,18 +731,21 @@ async function authPasskey(forceAll, useLegacy) {
         legacy: legacy
       })
     });
+    if (seq !== ACTION_SEQ) return;
     if (!startR.ok) { showStatus('Failed to start passkey authentication.'); return; }
     const startData = await startR.json();
+    if (seq !== ACTION_SEQ) return;
     renderPasskeyScope(forceAll ? null : startData.detected_mxid, legacy);
     const sessionId = startData.session_id;
     const options = decodeRequestOptions(startData);
     const credential = await navigator.credentials.get({ publicKey: options.publicKey });
+    if (seq !== ACTION_SEQ) return;
     const finishR = await postPasskeyFinish(sessionId, credential);
-    await handlePasskeyFinishResponse(finishR, options, sessionId, legacy);
+    await handlePasskeyFinishResponse(finishR, options, sessionId, legacy, seq);
   } catch (e) {
-    handlePasskeyCatch(e);
+    if (seq === ACTION_SEQ) handlePasskeyCatch(e);
   } finally {
-    setBusy(busyId, false);
+    if (seq === ACTION_SEQ) setBusy(busyId, false);
   }
 }
 
@@ -1028,6 +1056,7 @@ function showResult(html) {
 }
 
 function showTerminal(title, subtitle, autoClose, isWarning) {
+  clearAutoCloseTimer();
   $('auth-section').classList.add('hidden');
   $('result-section').classList.add('hidden');
   hideStatus();
@@ -1038,7 +1067,12 @@ function showTerminal(title, subtitle, autoClose, isWarning) {
   $('terminal-actions').innerHTML = '';
   section.classList.remove('hidden');
   focusHeading('terminal-title');
-  if (autoClose) setTimeout(() => { try { window.close(); } catch (_) {} }, 3000);
+  if (autoClose) {
+    AUTO_CLOSE_TIMER = setTimeout(() => {
+      AUTO_CLOSE_TIMER = null;
+      try { window.close(); } catch (_) {}
+    }, 3000);
+  }
 }
 
 function showStatus(msg) {
@@ -1054,14 +1088,15 @@ function setBusy(id, busy, label) {
   if (!el) return;
   el.disabled = !!busy;
   const span = el.querySelector('span');
-  if (label !== undefined && span) {
-    if (busy) {
+  if (!span) return;
+  if (busy) {
+    if (label !== undefined) {
       if (!el.dataset.origLabel) el.dataset.origLabel = span.textContent;
       span.textContent = label;
-    } else if (el.dataset.origLabel) {
-      span.textContent = el.dataset.origLabel;
-      delete el.dataset.origLabel;
     }
+  } else if (el.dataset.origLabel) {
+    span.textContent = el.dataset.origLabel;
+    delete el.dataset.origLabel;
   }
 }
 
@@ -1102,6 +1137,7 @@ function syncSignOut() {
 
 async function signOut() {
   ACTION_SEQ += 1;
+  clearAutoCloseTimer();
   hideStatus();
   try {
     const r = await fetch(BASE + '/account/sign_out', { method: 'POST' });
