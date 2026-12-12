@@ -626,6 +626,10 @@ fn steps_timeout() -> std::time::Duration {
 /// The `user_type` the P4 module and the reaper recognise a guest by.
 pub const GUEST_USER_TYPE: &str = "io.inblock.guest";
 
+/// The `user_type` written at account creation for plain-link meeting guests
+/// (Path B CAIP-122 sign-in with the signed guest statement from a `did:key`).
+pub const LINK_GUEST_USER_TYPE: &str = "io.inblock.link_guest";
+
 // ---------------------------------------------------------------------------------
 // /guest/continue
 // ---------------------------------------------------------------------------------
@@ -2026,6 +2030,7 @@ mod tests {
             Some(&e.config),
         )
         .await
+        .map(|o| (o.redirect_url, o.did))
     }
 
     fn redirect_error_of(r: Result<(url::Url, String), CustomError>) -> String {
@@ -2439,6 +2444,50 @@ mod tests {
         );
         assert_eq!(mock.count("POST provision_user"), 0);
         assert!(!record_of(&e, &lp).await.contains_key("acct_checked"));
+    }
+
+    /// F5 reverse cross-case: an existing plain-link guest account (`io.inblock.link_guest`)
+    /// hitting `handoff::provision_guest` is refused with `access_denied` (`account_exists`),
+    /// never re-typed to `io.inblock.guest`, and leaves no lease or write-ahead device behind.
+    #[tokio::test]
+    async fn f5_reverse_cross_case_existing_link_guest_refused_by_handoff_provision_guest() {
+        let Some((e, mock, synapse)) = guest_env(|_| {}).await else {
+            return;
+        };
+        let g = Guest::new();
+        let (lp, handle) = record(&e, &g, "minted", 600).await;
+        mock.flags.lock().unwrap().existing_account = Some(json!({
+            "name": format!("@{lp}:{SERVER}"),
+            "user_type": LINK_GUEST_USER_TYPE,
+        }));
+        let refusals_before = e.redis.guest_refusal_total_for_test().await;
+
+        let sid = start_session(&e, &g, &handle, "DEVICE_LINK_GUEST").await;
+        assert_eq!(
+            redirect_error_of(sign_in_as(&e, &synapse, &sid).await),
+            "access_denied"
+        );
+        assert_eq!(mock.count("GET admin/users/"), 1);
+        assert_eq!(mock.count("POST provision_user"), 0);
+        assert_eq!(
+            mock.count("PUT"),
+            0,
+            "must never re-tag an existing io.inblock.link_guest account"
+        );
+        assert_eq!(mock.count("POST upsert_device"), 0);
+        let rec = record_of(&e, &lp).await;
+        assert_ne!(rec["state"], "active");
+        assert!(!rec.contains_key("acct_checked"));
+        assert!(!rec.contains_key("lease_owner"));
+        assert_eq!(
+            e.redis.scard_for_test(&format!("guest:devices/{lp}")).await,
+            0,
+            "write-ahead device must be dropped on refusal"
+        );
+        assert!(
+            e.redis.guest_refusal_total_for_test().await > refusals_before,
+            "account_exists audit refusal must be counted"
+        );
     }
 
     /// #49 F5 (audit 1): a record left `provisioning` by an attempt that never passed the

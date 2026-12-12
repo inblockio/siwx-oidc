@@ -168,6 +168,17 @@ pub struct AdminUserRow {
     /// fails the page for the callers that share this row.
     #[serde(default, deserialize_with = "informational_string")]
     pub displayname: Option<String>,
+    /// Whether Synapse marks this account as a server administrator. Synapse's `v2/users`
+    /// responses write it as a bool or `0`/`1`; absent or `null` reads as `false`, and any
+    /// other type (string, float, object, array, out-of-range integer) fails deserialization
+    /// so security checks fail closed rather than misreading a privileged account.
+    #[serde(default, deserialize_with = "flag_from_bool_or_int")]
+    pub admin: bool,
+    /// The appservice that owns this account, if any (`null` or absent for ordinary users).
+    /// Non-string values fail deserialization so security checks fail closed rather than
+    /// misreading an appservice-owned account as ordinary.
+    #[serde(default)]
+    pub appservice_id: Option<String>,
 }
 
 /// A string that never fails the row: anything else is `None`.
@@ -199,7 +210,13 @@ where
 {
     match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Bool(b) => Ok(b),
-        serde_json::Value::Number(n) => Ok(n.as_i64().is_some_and(|n| n != 0)),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(serde::de::Error::custom(format!(
+                "expected a bool or 0/1 for a user flag, got {n}"
+            ))),
+        },
         serde_json::Value::Null => Ok(false),
         other => Err(serde::de::Error::custom(format!(
             "expected a bool or 0/1 for a user flag, got {}",
@@ -2764,6 +2781,65 @@ mod tests {
         );
         assert_eq!(name(json!({"name": "@a:hs"})), Some(None));
         assert_eq!(name(json!({"name": "@a:hs", "displayname": 7})), Some(None));
+    }
+
+    /// `admin` is parsed fail-closed from bool or `0`/`1`, defaulting to `false` for null or
+    /// absent and failing deserialization on malformed types (strings, floats, objects, arrays).
+    #[test]
+    fn a_user_row_reads_the_admin_flag_and_fails_closed_on_invalid_types() {
+        let flag = |row: serde_json::Value| {
+            serde_json::from_value::<AdminUserRow>(row)
+                .map(|r| r.admin)
+                .ok()
+        };
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 1})), Some(true));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 0})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": true})), Some(true));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": false})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": null})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs"})), Some(false));
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": "true"})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": "yes"})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 1.0})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": 2})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": {}})), None);
+        assert_eq!(flag(json!({"name": "@a:hs", "admin": []})), None);
+    }
+
+    /// `appservice_id` is `Some(id)` for a string, `None` for null or absent, and fails
+    /// deserialization on non-string values so security checks fail closed.
+    #[test]
+    fn a_user_row_reads_appservice_id_and_fails_closed_on_invalid_types() {
+        let appservice = |row: serde_json::Value| {
+            serde_json::from_value::<AdminUserRow>(row)
+                .map(|r| r.appservice_id)
+                .ok()
+        };
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": "bridge-1"})),
+            Some(Some("bridge-1".to_string()))
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": null})),
+            Some(None)
+        );
+        assert_eq!(appservice(json!({"name": "@a:hs"})), Some(None));
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": 42})),
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": true})),
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": {}})),
+            None
+        );
+        assert_eq!(
+            appservice(json!({"name": "@a:hs", "appservice_id": []})),
+            None
+        );
     }
 
     /// The orphan scan asks only for typed accounts (`not_user_type=`); the plain list keeps

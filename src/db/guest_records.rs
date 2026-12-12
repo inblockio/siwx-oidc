@@ -36,6 +36,72 @@ const DAILY_PREFIX: &str = "guest:quota/daily_mint/";
 const REAP_LEASE_PREFIX: &str = "guest:reap:lease/";
 const REAP_RETRY_PREFIX: &str = "guest:reap:retry/";
 const REAP_FAIL_PREFIX: &str = "guest:reap:fail/";
+/// TTL for the plain-link guest `acct_checked` retry fence (seconds).
+const LINK_GUEST_ACCT_CHECKED_TTL_SECS: u64 = 120;
+/// TTL for the plain-link guest per-localpart provisioning lock (seconds).
+const LINK_GUEST_PROV_LOCK_TTL_SECS: u64 = 30;
+/// TTL for the ordinary-member in-flight provisioning guard (seconds).
+const LINK_GUEST_MEMBER_INFLIGHT_TTL_SECS: u64 = 30;
+
+/// Atomic exclusive writer lock for plain-link guest provisioning.
+/// Refuses if any ordinary member provisioning is currently in flight (`KEYS[2]`) or
+/// if another link-guest attempt already holds the lock (`KEYS[1]`).
+/// `KEYS`: 1 `link_guest:prov_lock:{lp}`, 2 `link_guest:member_inflight:{lp}`.
+/// `ARGV`: 1 owner token, 2 TTL in seconds.
+const LINK_GUEST_PROV_LOCK: &str = r#"
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', tonumber(ARGV[2])) then return 1 else return 0 end
+"#;
+
+/// Owner-checked release for the plain-link guest provisioning lock.
+/// `KEYS`: 1 lock key. `ARGV`: 1 owner token.
+const LINK_GUEST_PROV_UNLOCK: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end
+"#;
+
+/// Atomic shared reader guard for ordinary member provisioning.
+/// Refuses (`0`) while a plain-link guest provisioning lock (`KEYS[1]`) is held;
+/// otherwise deletes any lingering `acct_checked` retry fence (`KEYS[3]`), increments
+/// the in-flight refcount (`KEYS[2]`), refreshes its TTL, and returns `1`.
+/// `KEYS`: 1 `link_guest:prov_lock:{lp}`, 2 `link_guest:member_inflight:{lp}`,
+/// 3 `link_guest:acct_checked:{lp}`. `ARGV`: 1 TTL in seconds.
+const LINK_GUEST_MEMBER_GUARD_BEGIN: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('DEL', KEYS[3])
+redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]))
+return 1
+"#;
+
+/// Release one shared ordinary-member provisioning guard refcount and defensively
+/// clear `acct_checked`. Deletes the refcount key when it reaches `<= 0` so `EXISTS`
+/// is immediately `0`.
+/// `KEYS`: 1 `link_guest:member_inflight:{lp}`, 2 `link_guest:acct_checked:{lp}`.
+const LINK_GUEST_MEMBER_GUARD_END: &str = r#"
+redis.call('DEL', KEYS[2])
+local n = redis.call('DECR', KEYS[1])
+if n <= 0 then redis.call('DEL', KEYS[1]) end
+return 1
+"#;
+
+/// Redis key for the plain-link guest `acct_checked` retry fence:
+/// `link_guest:acct_checked:{localpart}`.
+pub fn link_guest_acct_checked_key(localpart: &str) -> String {
+    format!("link_guest:acct_checked:{localpart}")
+}
+
+/// Redis key for the plain-link guest per-localpart provisioning lock:
+/// `link_guest:prov_lock:{localpart}`.
+pub fn link_guest_prov_lock_key(localpart: &str) -> String {
+    format!("link_guest:prov_lock:{localpart}")
+}
+
+/// Redis key for the ordinary-member in-flight provisioning refcount:
+/// `link_guest:member_inflight:{localpart}`.
+pub fn link_guest_member_inflight_key(localpart: &str) -> String {
+    format!("link_guest:member_inflight:{localpart}")
+}
+
 /// The reaper's per-entry lease: `guest:reap:lease/{localpart}` holds the owner token, with
 /// a `PX` lifetime. `NX` is what keeps two instances off one teardown.
 pub fn reap_lease_key(localpart: &str) -> String {
@@ -208,7 +274,8 @@ pub struct RedeemLimits {
 
 /// Mint one guest record, or refuse. `KEYS`: 1 invite, 2 record, 3 due, 4 by_invite,
 /// 5 handle, 6 control, 7 host's invite set, 8 daily-quota prefix, 9 `erased:did`,
-/// 10 `erased:user/<localpart>`, 11 `erased:user/<legacy localpart>`, 12 banned hosts. `KEYS[6]`
+/// 10 `erased:user/<localpart>`, 11 `erased:user/<legacy localpart>`, 12 banned hosts,
+/// 13 `link_guest:acct_checked:<localpart>`, 14 `link_guest:prov_lock:<localpart>`. `KEYS[6]`
 /// is the control HASH (`disabled` field). `ARGV`: 1 secret
 /// hash, 2 localpart, 3 did, 4 first, 5 second, 6 email (`""` for none), 7 consent
 /// version, 8 consent variant, 9 invite id, 10 global max, 11 daily max, 12 host live
@@ -229,6 +296,9 @@ if tonumber(f[2]) <= now then return {0, 'expired'} end
 -- the bounded guest count: a single-use invite (max_guests 1) burns here
 if tonumber(f[3]) >= tonumber(f[4]) then return {0, 'exhausted'} end
 for i = 9, 11 do
+  if redis.call('EXISTS', KEYS[i]) == 1 then return {0, 'did_in_use'} end
+end
+for i = 13, 14 do
   if redis.call('EXISTS', KEYS[i]) == 1 then return {0, 'did_in_use'} end
 end
 if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[10]) then return {0, 'quota', 'global_active'} end
@@ -1480,6 +1550,143 @@ impl RedisClient {
         Ok(marker.is_some_and(|m| m.starts_with("guest ")))
     }
 
+    /// Records that a brand-new plain-link guest localpart passed the Synapse existence check
+    /// before `provision_user` (`SET link_guest:acct_checked:{localpart} "1" EX 120`), so a
+    /// retry after a crash between `provision_user` and `admin_put_user(user_type)` can finish
+    /// tagging its own half-made account while pre-existing untagged accounts stay refused.
+    pub async fn mark_link_guest_acct_checked(&self, localpart: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: () = cmd("SET")
+            .arg(link_guest_acct_checked_key(localpart))
+            .arg("1")
+            .arg("EX")
+            .arg(LINK_GUEST_ACCT_CHECKED_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest mark acct_checked: {e}"))?;
+        Ok(())
+    }
+
+    /// Whether the plain-link guest `acct_checked` fence is live for `localpart`.
+    pub async fn is_link_guest_acct_checked(&self, localpart: &str) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let exists: i64 = cmd("EXISTS")
+            .arg(link_guest_acct_checked_key(localpart))
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest check acct_checked: {e}"))?;
+        Ok(exists > 0)
+    }
+
+    /// Clear the plain-link guest `acct_checked` fence after `user_type` has been written.
+    pub async fn clear_link_guest_acct_checked(&self, localpart: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: i64 = cmd("DEL")
+            .arg(link_guest_acct_checked_key(localpart))
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest clear acct_checked: {e}"))?;
+        Ok(())
+    }
+
+    /// Acquire the per-localpart plain-link guest provisioning lock atomically
+    /// (`link_guest:prov_lock:{localpart}`), refusing if any ordinary member provisioning
+    /// is currently in flight (`link_guest:member_inflight:{localpart}`) or another
+    /// link-guest attempt already holds the lock.
+    /// Returns `Ok(true)` if acquired, `Ok(false)` if contended.
+    pub async fn acquire_link_guest_prov_lock(&self, localpart: &str, token: &str) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let acquired: i64 = cmd("EVAL")
+            .arg(LINK_GUEST_PROV_LOCK)
+            .arg(2)
+            .arg(link_guest_prov_lock_key(localpart))
+            .arg(link_guest_member_inflight_key(localpart))
+            .arg(token)
+            .arg(LINK_GUEST_PROV_LOCK_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest acquire prov_lock: {e}"))?;
+        Ok(acquired == 1)
+    }
+
+    /// Release the per-localpart plain-link guest provisioning lock only if `token` still
+    /// matches the stored owner value.
+    pub async fn release_link_guest_prov_lock(&self, localpart: &str, token: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: i64 = cmd("EVAL")
+            .arg(LINK_GUEST_PROV_UNLOCK)
+            .arg(1)
+            .arg(link_guest_prov_lock_key(localpart))
+            .arg(token)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("link-guest release prov_lock: {e}"))?;
+        Ok(())
+    }
+
+    /// Acquire the shared ordinary-member provisioning guard for `localpart`.
+    /// Multiple concurrent ordinary member logins share the guard without blocking each
+    /// other; returns `Ok(false)` only while `link_guest:prov_lock:{localpart}` is held.
+    /// Atomically clears any lingering `link_guest:acct_checked:{localpart}` retry fence.
+    pub async fn begin_member_provision_guard(&self, localpart: &str) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let acquired: i64 = cmd("EVAL")
+            .arg(LINK_GUEST_MEMBER_GUARD_BEGIN)
+            .arg(3)
+            .arg(link_guest_prov_lock_key(localpart))
+            .arg(link_guest_member_inflight_key(localpart))
+            .arg(link_guest_acct_checked_key(localpart))
+            .arg(LINK_GUEST_MEMBER_INFLIGHT_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("member provision guard begin: {e}"))?;
+        Ok(acquired == 1)
+    }
+
+    /// Release the shared ordinary-member provisioning guard for `localpart`.
+    /// Decrements the in-flight refcount (deleting the key once it reaches `<= 0`) and
+    /// defensively clears `link_guest:acct_checked:{localpart}`.
+    pub async fn end_member_provision_guard(&self, localpart: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let _: i64 = cmd("EVAL")
+            .arg(LINK_GUEST_MEMBER_GUARD_END)
+            .arg(2)
+            .arg(link_guest_member_inflight_key(localpart))
+            .arg(link_guest_acct_checked_key(localpart))
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| anyhow!("member provision guard end: {e}"))?;
+        Ok(())
+    }
+
     /// The fence of a hand-off (`sign_in`, S4b): one script, on Redis `TIME`.
     ///
     /// Refuses a record that is not `minted`, `provisioning` or `active`, or is past its
@@ -1737,8 +1944,10 @@ impl RedisClient {
 
     /// Whether siwx-oidc already knows an account for this DID: an erasure marker (by
     /// DID or by either localpart), grants or a tombstone under either localpart, a
-    /// passkey index for the DID, or a guest record under the legacy localpart. No
-    /// Synapse call: the `sign_in` fence (S4) refuses a Synapse-side account.
+    /// passkey index for the DID, a guest record under either localpart, or an in-flight /
+    /// retry-fenced provisioning (`link_guest:acct_checked`, `link_guest:prov_lock`, or
+    /// `link_guest:member_inflight`). No Synapse call: the `sign_in` fence (S4) refuses a
+    /// Synapse-side account.
     pub async fn guest_did_known(
         &self,
         did: &str,
@@ -1754,6 +1963,9 @@ impl RedisClient {
             keys.push(format!("{}/{lp}", super::grant::KV_GRANT_USER_IDX_PREFIX));
             keys.push(format!("{}/{lp}", super::KV_USER_TOMBSTONE_PREFIX));
             keys.push(guest_account_key(lp));
+            keys.push(link_guest_acct_checked_key(lp));
+            keys.push(link_guest_prov_lock_key(lp));
+            keys.push(link_guest_member_inflight_key(lp));
         }
         let mut conn = self
             .pool
@@ -1786,7 +1998,7 @@ impl RedisClient {
         let erased = |lp: &str| format!("{}/{lp}", super::KV_ERASED_USER_PREFIX);
         let reply: Vec<Value> = cmd("EVAL")
             .arg(REDEEM)
-            .arg(12)
+            .arg(14)
             .arg(invite_key(g.invite_id))
             .arg(guest_account_key(g.localpart))
             .arg(DUE_KEY)
@@ -1803,6 +2015,8 @@ impl RedisClient {
             .arg(erased(g.localpart))
             .arg(erased(g.legacy_localpart))
             .arg(BANNED_HOSTS_KEY)
+            .arg(link_guest_acct_checked_key(g.localpart))
+            .arg(link_guest_prov_lock_key(g.localpart))
             .arg(g.secret_hash)
             .arg(g.localpart)
             .arg(g.did)

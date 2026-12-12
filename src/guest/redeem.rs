@@ -935,6 +935,103 @@ mod tests {
         assert!(e.record(&reaped).await.is_empty());
     }
 
+    /// F1: `guest_did_known`, the atomic `REDEEM` Lua script (`redeem_guest`), and
+    /// `POST /guest/redeem` all refuse with `did_in_use` when `link_guest:acct_checked:{lp}`
+    /// or `link_guest:prov_lock:{lp}` exists in Redis, writing nothing.
+    #[tokio::test]
+    async fn f1_link_guest_acct_checked_and_prov_lock_refuse_redeem_as_did_in_use() {
+        let Some(e) = env(|_| {}).await else { return };
+        let inv = e.invite(Kind::Open, 10).await;
+        let gate = e.redis.read_invite_gate(&inv.id).await.unwrap().unwrap();
+        let limits = RedeemLimits {
+            global_active: 100,
+            daily_mint: 100,
+            host_live_guests: 100,
+        };
+
+        for kind in ["acct_checked", "prov_lock"] {
+            let g = Guest::new();
+            let lp = localpart_for(&g.did);
+            let legacy = legacy_localpart(&g.did);
+            let did_hash = did_sha256_hex(&g.did);
+
+            if kind == "acct_checked" {
+                e.redis.mark_link_guest_acct_checked(&lp).await.unwrap();
+            } else {
+                assert!(e
+                    .redis
+                    .acquire_link_guest_prov_lock(&lp, "lock-owner")
+                    .await
+                    .unwrap());
+            }
+
+            // 1. Pre-script `guest_did_known` detects the key.
+            assert!(
+                e.redis
+                    .guest_did_known(&g.did, &did_hash, &[lp.as_str(), legacy.as_str()])
+                    .await
+                    .unwrap(),
+                "{kind}: guest_did_known must report true"
+            );
+
+            // 2. Atomic `REDEEM` Lua script independently refuses with `DidInUse`.
+            let lua_res = e
+                .redis
+                .redeem_guest(
+                    &gate.host,
+                    &NewGuest {
+                        invite_id: &inv.id,
+                        secret_hash: &gate.secret_hash,
+                        localpart: &lp,
+                        legacy_localpart: &legacy,
+                        did: &g.did,
+                        did_sha256_hex: &did_hash,
+                        first_name: "Ada",
+                        second_name: "Lovelace",
+                        email: None,
+                        consent_version: "1",
+                        consent_variant: "a",
+                        handle_sha256_hex: &hex::encode(Sha256::digest(kind.as_bytes())),
+                    },
+                    &limits,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                lua_res,
+                RedeemOutcome::Refused(RedeemRefusal::DidInUse),
+                "{kind}: atomic REDEEM Lua script must refuse with DidInUse"
+            );
+
+            // 3. Full HTTP `/guest/redeem` returns 409 `did_in_use` and writes nothing.
+            let r = e.redeem(&inv, &g).await;
+            assert_eq!(
+                (r.status, r.error()),
+                (409, "did_in_use".into()),
+                "{kind}: HTTP redeem must return 409 did_in_use"
+            );
+            assert!(e.record(&g).await.is_empty(), "{kind}: no record written");
+
+            // Clean up key and verify the DID is no longer flagged.
+            if kind == "acct_checked" {
+                e.redis.clear_link_guest_acct_checked(&lp).await.unwrap();
+            } else {
+                e.redis
+                    .release_link_guest_prov_lock(&lp, "lock-owner")
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                !e.redis
+                    .guest_did_known(&g.did, &did_hash, &[lp.as_str(), legacy.as_str()])
+                    .await
+                    .unwrap(),
+                "{kind}: cleared key must no longer trigger guest_did_known"
+            );
+        }
+        assert_eq!(e.used(&inv).await, "0");
+    }
+
     /// The order is secret, state, validation, proof; every input refusal writes nothing.
     #[tokio::test]
     async fn st13_st15_input_refusals_have_their_classes_and_write_nothing() {

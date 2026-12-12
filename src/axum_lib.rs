@@ -503,7 +503,7 @@ async fn sign_in(
         key: state.signing_key.as_ref(),
         issuer: state.config.base_url.as_str(),
     };
-    let (url, did) = match oidc::sign_in(
+    let signed_in = match oidc::sign_in(
         &state.config.base_url,
         &state.config.supported_did_methods,
         &state.config.supported_pkh_namespaces,
@@ -527,17 +527,22 @@ async fn sign_in(
     // HttpOnly, SameSite=Strict, Secure on https). The cookie value is the opaque
     // token only; the DID lives solely in Redis. A failure to mint must not break a
     // successful login, so it degrades to no cookie (next login is usernameless).
+    //
+    // Plain-link guest sign-ins NEVER mint or overwrite `siwx_user`, so a guest
+    // session cannot clobber an existing member's passkey-picker cookie.
     let mut headers = HeaderMap::new();
-    match state.redis_client.create_user_session(&did).await {
-        Ok(token) => {
-            let cookie = user_cookie_set(&state.config.base_url, &token);
-            if let Ok(v) = cookie.parse() {
-                headers.insert(header::SET_COOKIE, v);
+    if !signed_in.is_link_guest {
+        match state.redis_client.create_user_session(&signed_in.did).await {
+            Ok(token) => {
+                let cookie = user_cookie_set(&state.config.base_url, &token);
+                if let Ok(v) = cookie.parse() {
+                    headers.insert(header::SET_COOKIE, v);
+                }
             }
+            Err(e) => warn!(error = %e, "sign_in: failed to mint user-session cookie"),
         }
-        Err(e) => warn!(error = %e, "sign_in: failed to mint user-session cookie"),
     }
-    Ok((headers, Redirect::to(url.as_str())))
+    Ok((headers, Redirect::to(signed_in.redirect_url.as_str())))
 }
 
 async fn register(
@@ -5234,5 +5239,241 @@ mod device_passkey_two_rp_tests {
         );
 
         redis.revoke_own_sessions(unscoped_did).await.ok();
+    }
+}
+
+#[cfg(test)]
+mod link_guest_cookie_isolation_tests {
+    //! Defensive check 2c: `/sign_in` MUST NOT mint or emit `Set-Cookie: siwx_user=...`
+    //! on a plain-link guest sign-in, so a guest login can never overwrite a member's
+    //! passkey-picker cookie. Ordinary Path B sign-in serves as the positive control.
+    use super::*;
+    use chrono::{Duration, Utc};
+    use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
+    use headers::HeaderMapExt;
+    use openidconnect::core::CoreClientAuthMethod;
+    use openidconnect::RedirectUrl;
+    use siwx_oidc::db::{AuthorizationRequest, ClientClass, SessionEntry, SESSION_COOKIE_NAME};
+
+    const REDIRECT: &str = "https://meet.example.org/callback";
+    const DOMAIN: &str = "meet.example.org";
+    const SERVER_NAME: &str = "matrix.example.org";
+
+    fn ed_key() -> EdSigningKey {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+        EdSigningKey::from_bytes(&seed)
+    }
+
+    fn ed_did(key: &EdSigningKey) -> String {
+        let mut buf = vec![0xed, 0x01];
+        buf.extend_from_slice(key.verifying_key().as_bytes());
+        format!("did:key:z{}", bs58::encode(buf).into_string())
+    }
+
+    fn build_state(redis: RedisClient, synapse: SynapseClient) -> AppState {
+        let base = url::Url::parse("https://siwx.example.org").unwrap();
+        let (wa_config, rp_dispatch) =
+            wa::build_rp_dispatch(&base, None, None, None).expect("build rp dispatch");
+        AppState {
+            signing_key: Arc::new(EcdsaSigningKey::generate()),
+            retired_verification_keys: Arc::new(Vec::new()),
+            config: config::Config {
+                base_url: base,
+                supported_did_methods: vec!["key".into()],
+                matrix_server_name: Some(SERVER_NAME.into()),
+                mas_shared_secret: Some("mas-secret".into()),
+                ens_api_url: None,
+                eth_provider: None,
+                ..config::Config::default()
+            },
+            redis_client: redis,
+            webauthn: Arc::new(wa_config.webauthn),
+            rp_dispatch: Arc::new(rp_dispatch),
+            synapse_client: Some(Arc::new(synapse)),
+        }
+    }
+
+    async fn run_sign_in(
+        state: AppState,
+        statement: &str,
+        incoming_member_cookie: Option<&str>,
+    ) -> (HeaderMap, String, String) {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let client_id = format!("cookie-iso-{nonce}");
+        let mut client = ClientEntry::new(
+            "secret",
+            SiwxClientMetadata::new(
+                vec![RedirectUrl::new(REDIRECT.into()).unwrap()],
+                LogoutClientMetadata::default(),
+            )
+            .set_token_endpoint_auth_method(Some(CoreClientAuthMethod::None)),
+            None,
+        );
+        client.class = ClientClass::Matrix;
+        state
+            .redis_client
+            .set_client(client_id.clone(), client)
+            .await
+            .unwrap();
+        let session_id = format!("cookie-iso-sess-{nonce}");
+        state
+            .redis_client
+            .set_session(
+                session_id.clone(),
+                SessionEntry {
+                    siwe_nonce: nonce.clone(),
+                    secret: "s".into(),
+                    signin_count: 0,
+                    verified_did: None,
+                    request: Some(AuthorizationRequest {
+                        client_id,
+                        redirect_uri: REDIRECT.into(),
+                        state: "s".into(),
+                        response_mode: None,
+                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+                        scope: Some("openid".into()),
+                        nonce: None,
+                        resource: None,
+                    }),
+                    guest_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let key = ed_key();
+        let did = ed_did(&key);
+        let exp = (Utc::now() + Duration::minutes(15)).to_rfc3339();
+        let msg = format!(
+            "{DOMAIN} wants you to sign in with your Ed25519 key:\n\
+             {}\n\
+             \n\
+             {statement}\n\
+             \n\
+             URI: {REDIRECT}\n\
+             Version: 1\n\
+             Nonce: {nonce}\n\
+             Issued At: 2026-12-11T21:00:00.000Z\n\
+             Expiration Time: {exp}\n\
+             Resources:\n\
+             - {REDIRECT}",
+            did.strip_prefix("did:key:").unwrap(),
+        );
+        let sig = hex::encode(key.sign(msg.as_bytes()).to_bytes());
+        let siwx = urlencoding::encode(
+            &serde_json::to_string(&oidc::SiwxCookie {
+                did: did.clone(),
+                message: msg,
+                signature: sig,
+            })
+            .unwrap(),
+        )
+        .into_owned();
+
+        let mut cookie_str = format!("{SESSION_COOKIE_NAME}={session_id}; siwx={siwx}");
+        if let Some(member_tok) = incoming_member_cookie {
+            cookie_str.push_str(&format!("; {USER_SESSION_COOKIE}={member_tok}"));
+        }
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::COOKIE, cookie_str.parse().unwrap());
+        let typed = req_headers.typed_get::<headers::Cookie>().unwrap();
+
+        let (resp_headers, redirect) =
+            sign_in(State(state), Some(TypedHeader(typed)), RawQuery(None))
+                .await
+                .expect("sign_in HTTP handler must succeed");
+        let location = redirect
+            .into_response()
+            .headers()
+            .get(header::LOCATION)
+            .expect("redirect must have Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        (resp_headers, location, did)
+    }
+
+    #[tokio::test]
+    async fn link_guest_sign_in_does_not_set_or_overwrite_siwx_user_cookie() {
+        let Some(redis) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let (_mock, synapse, server) =
+            crate::oidc::link_guest_tests::spawn_mock_synapse(&redis).await;
+        let state = build_state(redis.clone(), synapse);
+
+        // Pre-existing member `siwx_user` cookie on the same browser.
+        let member_did = "did:key:z6MkExistingMemberCookieOwner";
+        let member_token = redis.create_user_session(member_did).await.unwrap();
+
+        let (guest_headers, guest_location, guest_did) = run_sign_in(
+            state.clone(),
+            &format!("You are signing in to {DOMAIN} as a guest."),
+            Some(&member_token),
+        )
+        .await;
+        assert!(
+            !guest_headers.get_all(header::SET_COOKIE).iter().any(|v| v
+                .to_str()
+                .unwrap_or("")
+                .starts_with(&format!("{USER_SESSION_COOKIE}="))),
+            "link-guest sign-in MUST NOT emit Set-Cookie: siwx_user=...: {guest_headers:?}"
+        );
+        assert_eq!(
+            redis
+                .lookup_user_session(&member_token)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(member_did),
+            "existing member siwx_user session in Redis must stay intact"
+        );
+        // Inspect the issued authorization code and verify CodeEntry.did equals the guest DID,
+        // NOT the incoming `siwx_user` member DID.
+        let guest_redirect_url = url::Url::parse(&guest_location).unwrap();
+        let guest_code = guest_redirect_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("link-guest redirect must carry an authorization code");
+        let guest_code_entry = redis
+            .try_consume_code(guest_code)
+            .await
+            .unwrap()
+            .expect("link-guest code must be stored in Redis");
+        assert_eq!(
+            guest_code_entry.did, guest_did,
+            "issued code must belong to the guest DID"
+        );
+        assert_ne!(
+            guest_code_entry.did, member_did,
+            "issued code must never adopt the incoming siwx_user member DID"
+        );
+
+        // Positive control: ordinary non-guest Path B sign-in DOES set `siwx_user=...`.
+        let (ordinary_headers, ordinary_location, ordinary_did) =
+            run_sign_in(state, &format!("You are signing in to {DOMAIN}."), None).await;
+        assert!(
+            ordinary_headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|v| v.to_str().unwrap_or("").starts_with(&format!("{USER_SESSION_COOKIE}="))),
+            "ordinary Path B sign-in must still emit Set-Cookie: siwx_user=...: {ordinary_headers:?}"
+        );
+        let ordinary_code = url::Url::parse(&ordinary_location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("ordinary redirect must carry an authorization code");
+        let ordinary_entry = redis
+            .try_consume_code(ordinary_code)
+            .await
+            .unwrap()
+            .expect("ordinary code must be stored in Redis");
+        assert_eq!(ordinary_entry.did, ordinary_did);
+
+        server.abort();
     }
 }
