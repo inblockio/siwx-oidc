@@ -23,4 +23,20 @@ ignore = [
   # Review trigger (first of): an rsa release that fixes Marvin (0.10 line), siwx-oidc
   # starting to hold RSA private keys (e.g. an RS256 signing option), or 2027-03-29.
   "RUSTSEC-2023-0071",
+
+  # RUSTSEC-2026-0620: curve25519-dalek 4.1.3 AVX-512 backend scalar multiplication bug.
+  # Reason: NOT APPLICABLE (vulnerable_code_not_present). In curve25519-dalek 4.1.3,
+  # build.rs only emits `cargo:rustc-cfg=nightly` when Channel::Nightly, and
+  # src/backend/mod.rs gates all BackendKind::Avx512 code behind
+  # `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`. siwx-oidc builds
+  # strictly on the stable Rust toolchain (Dockerfile: clux/muslrust:stable; CI:
+  # ubuntu-24.04 default stable; zero nightly references in repo). Updating to
+  # curve25519-dalek 5.1.0 is additionally blocked upstream on aqua-auth v0.9.1 /
+  # ed25519-dalek 2.x / openidconnect 4.0.1.
+  # Evidence + VEX: security/EXCEPTIONS.md, security/vex/siwx-oidc.openvex.json
+  # Decided: Nightwatch CVE Motivator, 2026-12-14.
+  # Review trigger (first of): switching any build/CI target to nightly Rust,
+  # aqua-auth/openidconnect moving to ed25519-dalek / curve25519-dalek >= 5.1.0,
+  # or 2027-06-14.
+  "RUSTSEC-2026-0620",
 ]
