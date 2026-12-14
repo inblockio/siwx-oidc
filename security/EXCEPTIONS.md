@@ -11,6 +11,15 @@ re-verify or remove the exception (all three places together).
 | ID | Crate@version | Status | Justification | Evidence | Decided | Review trigger (first of) |
 |---|---|---|---|---|---|---|
 | RUSTSEC-2023-0071 (CVE-2023-49092, GHSA-c38w-74pg-36hr, GHSA-4grx-2x9w-596c) | rsa@0.9.10 | not_affected | vulnerable_code_not_in_execute_path: Marvin needs RSA private-key ops (decrypt/sign); siwx-oidc holds no RSA private key and signs only with ES256 | `src/oidc.rs` signing key is `p256::ecdsa::SigningKey` (`EcdsaSigningKey::from_pem` / `generate`), `SIGNING_ALG = [EcdsaP256Sha256]`; retired keys parsed as P-256 public keys, PEMs containing `PRIVATE KEY` rejected; no `rsa` reference in `src/` or aqua-auth v0.7.0; `cargo tree -i rsa`: only openidconnect 4.0.1 and crypto-glue 0.1.16 (webauthn-rs-core / webauthn-attestation-ca), both using RS256 public-key verification only; dev + prod discovery advertise only ES256 signing and no JWE algs, `/jwk` holds only EC P-256 keys (checked 2026-09-29) | Tim Bansemer, 2026-09-29 | an rsa release fixing Marvin (0.10 line); siwx-oidc starting to hold RSA private keys (e.g. RS256 signing or RSA JWE); 2027-03-29 |
+| RUSTSEC-2026-0620 | curve25519-dalek@4.1.3 | not_affected | vulnerable_code_not_present: AVX-512 scalar multiplication bug only compiles under `nightly` Rust (`cfg(all(curve25519_dalek_backend = "simd", nightly))`) | `curve25519-dalek-4.1.3/build.rs` emits `nightly` cfg only when `rustc_version::Channel::Nightly`; `src/backend/mod.rs` compiles `BackendKind::Avx512` only under `#[cfg(all(curve25519_dalek_backend = "simd", nightly))]`. `siwx-oidc` builds strictly on `stable` (`Dockerfile`: `clux/muslrust:stable@sha256:fb4bd163...`; `.github/workflows/ci.yml`: `ubuntu-24.04` default stable; zero `nightly` references). `cargo tree -i curve25519-dalek`: transitive only via `aqua-auth v0.9.1` and `ed25519-dalek 2.2.0` (`openidconnect 4.0.1`) | Nightwatch CVE Motivator, 2026-12-14 | any build switching to nightly Rust; upstream `aqua-auth` / `openidconnect` / `ed25519-dalek` upgrade to `curve25519-dalek >= 5.1.0`; 2027-06-14 |
+
+## Upstream-blocked advisories (monitored, NOT ignored)
+
+The advisories below remain active in `cargo audit` because the affected code paths are exercised (no VEX exemption is claimed) and no non-breaking lockfile bump resolves them yet:
+
+| ID | Crate@version | Status | Reason blocked | Next action |
+|---|---|---|---|---|
+| RUSTSEC-2026-0387 | crypto-bigint@0.5.5 | monitored (`ATTEND`) | `p256::ecdsa::SigningKey` (`src/oidc.rs`, `siwx-signer`) wraps `elliptic-curve 0.13.8 -> crypto-bigint 0.5.5` for ES256 signing. `elliptic-curve 0.13.8` is pinned transitively across `aqua-auth v0.9.1`, `webauthn-rs =0.6.1-dev`, `openidconnect 4.0.1`, and `alloy 1.7.3..1.8.x`. Fixed `crypto-bigint >= 0.7.6` requires upstream `elliptic-curve 0.14` migration | Re-check whenever `aqua-auth`, `openidconnect`, `webauthn-rs`, or `alloy` ships `elliptic-curve 0.14` |
 
 ## Guest mode: residual risks
 
