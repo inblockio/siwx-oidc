@@ -538,14 +538,16 @@ async fn sign_in(
 /// Sign in a new identity on `devices` (in order) and record the account.
 /// The account's MXID comes from whoami with the first device's access token;
 /// `whoami_all` also checks every other device (the `access-token` shape
-/// keeps its second access token unused).
+/// keeps its second access token unused). When `existing_reg` is `Some`,
+/// reuses that public client registration instead of calling `POST /register`.
 async fn mint_session(
     target: &Target,
     minting: &mut Vec<Minting>,
     shape_name: &str,
     devices: &[String],
     whoami_all: bool,
-) -> anyhow::Result<(Session, String)> {
+    existing_reg: Option<&live::Registration>,
+) -> anyhow::Result<(Session, live::Registration)> {
     let key = SiwxKey::generate_ed25519();
     let did = key.did();
     let key_pem = key.to_pem()?;
@@ -553,7 +555,10 @@ async fn mint_session(
         key: SiwxKey::from_pem(&key_pem)?,
         signed_in: false,
     });
-    let reg = register_public_client(target, CLIENT_NAME).await?;
+    let reg = match existing_reg {
+        Some(existing) => existing.clone(),
+        None => register_public_client(target, CLIENT_NAME).await?,
+    };
     let mut minted = Vec::new();
     let mut mxid: Option<String> = None;
     for (i, device_id) in devices.iter().enumerate() {
@@ -591,38 +596,44 @@ async fn mint_session(
             shape: shape_name.to_string(),
             key_pem,
             did,
-            client_id: reg.client_id,
+            client_id: reg.client_id.clone(),
             mxid: mxid.expect("one device at least"),
             devices: minted,
         },
-        reg.registration_access_token,
+        reg,
     ))
 }
 
 async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result<State> {
     let agent_device = || format!("AQUA_{}", random_upper(12));
     let mut sessions = Vec::new();
+    // Register one shared public client for the 6 shapes that never delete
+    // their registration, and a dedicated client only for `registration-deleted`
+    // (2 POST /register calls total, well inside prod's 5/min Caddy budget).
+    let shared_reg = register_public_client(target, CLIENT_NAME).await?;
 
-    let (agent, _) = mint_session(target, minting, "agent", &[agent_device()], false).await?;
+    let (agent, _) = mint_session(
+        target,
+        minting,
+        "agent",
+        &[agent_device()],
+        false,
+        Some(&shared_reg),
+    )
+    .await?;
     let minted_format = format_of(&agent.devices[0].refresh_token).expect("checked by the mint");
     sessions.push(agent);
 
-    let (gone, registration_access_token) = mint_session(
+    let (gone, gone_reg) = mint_session(
         target,
         minting,
         "registration-deleted",
         &[agent_device()],
         false,
+        None,
     )
     .await?;
-    delete_registration(
-        target,
-        &live::Registration {
-            client_id: gone.client_id.clone(),
-            registration_access_token,
-        },
-    )
-    .await?;
+    delete_registration(target, &gone_reg).await?;
     eprintln!("ok      the registration-deleted session's client registration is deleted");
     sessions.push(gone);
 
@@ -632,6 +643,7 @@ async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result
         "element-x",
         &[element_x_device_id()],
         false,
+        Some(&shared_reg),
     )
     .await?;
     sessions.push(ex);
@@ -642,6 +654,7 @@ async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result
         "matrix-refresh",
         &[random_upper(10)],
         false,
+        Some(&shared_reg),
     )
     .await?;
     sessions.push(matrix);
@@ -655,6 +668,7 @@ async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result
         "access-token",
         &[agent_device(), agent_device()],
         false,
+        Some(&shared_reg),
     )
     .await?;
     sessions.push(access);
@@ -665,6 +679,7 @@ async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result
         "device-delete",
         &[element_x_device_id(), agent_device()],
         true,
+        Some(&shared_reg),
     )
     .await?;
     sessions.push(delete);
@@ -675,6 +690,7 @@ async fn mint_all(target: &Target, minting: &mut Vec<Minting>) -> anyhow::Result
         "rotated-before-switch",
         &[agent_device()],
         false,
+        Some(&shared_reg),
     )
     .await?;
 
@@ -1129,6 +1145,65 @@ async fn check_refresh_response_lost_before_the_switch_has_the_documented_outcom
 // Cleanup
 // ---------------------------------------------------------------------------
 
+async fn run_cleanup(target: &Target, dir: &Path, state: &State) -> Checks {
+    let mut checks = Checks::of("cleanup");
+    // Register one shared public client for every sign-in refusal probe
+    // instead of hitting POST /register once per session inside the loop.
+    let shared_reg = if state.sessions.is_empty() {
+        None
+    } else {
+        match register_public_client(target, CLIENT_NAME).await {
+            Ok(reg) => Some(reg),
+            Err(e) => {
+                checks.check(false, "a client registers for the sign-in probe", e);
+                None
+            }
+        }
+    };
+    for session in &state.sessions {
+        let key = match session.key() {
+            Ok(key) => key,
+            Err(e) => {
+                checks.check(false, &format!("{}: the key is readable", session.shape), e);
+                continue;
+            }
+        };
+        if !marker_path(dir, &session.shape).exists() {
+            match deactivate(target, &key).await {
+                Ok(()) => {
+                    eprintln!("ok      {}: deactivated by the cleanup", session.shape);
+                    write_private(&marker_path(dir, &session.shape), b"deactivated\n").ok();
+                }
+                Err(e) => {
+                    checks.check(false, &format!("{}: deactivated", session.shape), e);
+                    continue;
+                }
+            }
+        }
+        let Some(reg) = shared_reg.as_ref() else {
+            continue;
+        };
+        let refused = authenticate_with_device(
+            &target.server,
+            &reg.client_id,
+            REDIRECT_URI,
+            &key,
+            Some(&session.devices[0].device_id),
+        )
+        .await
+        .is_err();
+        checks.check(
+            refused,
+            &format!(
+                "{}: the deactivated account refuses a new sign-in",
+                session.shape
+            ),
+            "the sign-in succeeded",
+        );
+    }
+    checks
+}
+
 /// `cleanup`: every account the mint created is deactivated (here, if no
 /// check did it) and refuses a new sign-in; then the state is removed.
 #[tokio::test]
@@ -1139,51 +1214,7 @@ async fn cleanup_every_account_is_deactivated_and_refuses_sign_in() {
         return;
     };
     let state = read_state(&dir, &target).unwrap_or_else(|e| panic!("{test}: {e:#}"));
-    let mut checks = Checks::of("cleanup");
-    for session in &state.sessions {
-        let key = match session.key() {
-            Ok(key) => key,
-            Err(e) => {
-                checks.check(false, &format!("{}: the key is readable", session.shape), e);
-                continue;
-            }
-        };
-        if !marker_path(&dir, &session.shape).exists() {
-            match deactivate(&target, &key).await {
-                Ok(()) => {
-                    eprintln!("ok      {}: deactivated by the cleanup", session.shape);
-                    write_private(&marker_path(&dir, &session.shape), b"deactivated\n").ok();
-                }
-                Err(e) => {
-                    checks.check(false, &format!("{}: deactivated", session.shape), e);
-                    continue;
-                }
-            }
-        }
-        let refused = match register_public_client(&target, CLIENT_NAME).await {
-            Ok(reg) => authenticate_with_device(
-                &target.server,
-                &reg.client_id,
-                REDIRECT_URI,
-                &key,
-                Some(&session.devices[0].device_id),
-            )
-            .await
-            .is_err(),
-            Err(e) => {
-                checks.check(false, "a client registers for the sign-in probe", e);
-                continue;
-            }
-        };
-        checks.check(
-            refused,
-            &format!(
-                "{}: the deactivated account refuses a new sign-in",
-                session.shape
-            ),
-            "the sign-in succeeded",
-        );
-    }
+    let checks = run_cleanup(&target, &dir, &state).await;
     assert!(
         checks.failed.is_empty(),
         "{test}: {} check(s) failed, the state is kept: {:#?}",
@@ -1235,5 +1266,429 @@ fn a_state_directory_others_may_read_is_refused() {
     assert!(private(0o600));
     for open in [0o750, 0o705, 0o755, 0o777, 0o640, 0o604] {
         assert!(!private(open), "{open:o}");
+    }
+}
+
+mod mock_budget_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Default)]
+    struct MockState {
+        next_id: usize,
+        registered_clients: Vec<String>,
+        active_clients: HashSet<String>,
+        deleted_clients: Vec<String>,
+        sessions: HashMap<String, String>,
+        codes: HashMap<String, (String, String)>,
+        access_tokens: HashMap<String, (String, String)>,
+        refresh_tokens: HashMap<String, (String, String, String)>,
+        did_to_mxid: HashMap<String, String>,
+        deactivated_dids: HashSet<String>,
+        refused_sign_ins: usize,
+    }
+
+    struct HttpRequest {
+        method: String,
+        path: String,
+        query: HashMap<String, String>,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn base62(len: usize) -> String {
+        use rand::{distributions::Alphanumeric, Rng};
+        rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(len)
+            .map(char::from)
+            .collect()
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let (method, path, query, headers, content_len) = {
+            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+            let mut lines = header_str.lines();
+            let request_line = lines.next()?;
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next()?.to_string();
+            let target = parts.next()?;
+            let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+            let query = url::form_urlencoded::parse(raw_query.as_bytes())
+                .into_owned()
+                .collect();
+            let mut headers = HashMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            let content_len = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            (method, path.to_string(), query, headers, content_len)
+        };
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf[header_end..header_end + content_len].to_vec();
+        Some(HttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        })
+    }
+
+    fn json_response(status: u16, reason: &str, body: serde_json::Value) -> String {
+        let text = body.to_string();
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        )
+    }
+
+    fn redirect_response(location: &str, set_cookie: Option<&str>) -> String {
+        let cookie_hdr = set_cookie
+            .map(|c| format!("Set-Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "HTTP/1.1 303 See Other\r\nLocation: {location}\r\n{cookie_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn handle_request(base: &str, state: &Mutex<MockState>, req: &HttpRequest) -> String {
+        let mut st = state.lock().unwrap();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/register") => {
+                st.next_id += 1;
+                let client_id = format!("client-{}", st.next_id);
+                let rat = format!("rat-{}", st.next_id);
+                st.registered_clients.push(client_id.clone());
+                st.active_clients.insert(client_id.clone());
+                json_response(
+                    201,
+                    "Created",
+                    serde_json::json!({
+                        "client_id": client_id,
+                        "registration_access_token": rat,
+                    }),
+                )
+            }
+            ("DELETE", path) if path.starts_with("/client/") => {
+                let id = path["/client/".len()..].to_string();
+                st.active_clients.remove(&id);
+                st.deleted_clients.push(id);
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            ("GET", "/authorize") => {
+                let client_id = req.query.get("client_id").cloned().unwrap_or_default();
+                if !st.active_clients.contains(&client_id) {
+                    return json_response(
+                        401,
+                        "Unauthorized",
+                        serde_json::json!({"error": "invalid_client"}),
+                    );
+                }
+                let redirect_uri = req.query.get("redirect_uri").cloned().unwrap_or_default();
+                let oauth_state = req.query.get("state").cloned().unwrap_or_default();
+                let scope = req.query.get("scope").cloned().unwrap_or_default();
+                let device_id = scope
+                    .split(' ')
+                    .find_map(|s| s.strip_prefix("urn:matrix:client:device:"))
+                    .unwrap_or("DEV")
+                    .to_string();
+                st.next_id += 1;
+                let nonce = format!("nonce-{}", st.next_id);
+                let session_id = format!("sess-{}", st.next_id);
+                st.sessions.insert(session_id.clone(), device_id);
+                let loc = format!(
+                    "/sign_in?nonce={}&state={}&redirect_uri={}&client_id={}",
+                    urlencoding::encode(&nonce),
+                    urlencoding::encode(&oauth_state),
+                    urlencoding::encode(&redirect_uri),
+                    urlencoding::encode(&client_id),
+                );
+                let cookie_hdr = format!("session={session_id}; Path=/");
+                redirect_response(&loc, Some(&cookie_hdr))
+            }
+            ("GET", "/sign_in") => {
+                let client_id = req.query.get("client_id").cloned().unwrap_or_default();
+                if !st.active_clients.contains(&client_id) {
+                    return json_response(
+                        401,
+                        "Unauthorized",
+                        serde_json::json!({"error": "invalid_client"}),
+                    );
+                }
+                let redirect_uri = req.query.get("redirect_uri").cloned().unwrap_or_default();
+                let oauth_state = req.query.get("state").cloned().unwrap_or_default();
+                let cookie_hdr = req.headers.get("cookie").map(String::as_str).unwrap_or("");
+                let session_id = cookie_hdr
+                    .split(';')
+                    .map(str::trim)
+                    .find_map(|part| part.strip_prefix("session="))
+                    .unwrap_or("");
+                let siwx_raw = cookie_hdr
+                    .split(';')
+                    .map(str::trim)
+                    .find_map(|part| part.strip_prefix("siwx="))
+                    .unwrap_or("");
+                let siwx_decoded = urlencoding::decode(siwx_raw).unwrap_or_default();
+                let siwx_json: serde_json::Value =
+                    serde_json::from_str(&siwx_decoded).unwrap_or_default();
+                let did = siwx_json["did"].as_str().unwrap_or_default().to_string();
+                if st.deactivated_dids.contains(&did) {
+                    st.refused_sign_ins += 1;
+                    let loc = format!("{redirect_uri}?error=access_denied");
+                    return redirect_response(&loc, None);
+                }
+                let device_id = st
+                    .sessions
+                    .remove(session_id)
+                    .unwrap_or_else(|| "DEV".to_string());
+                st.next_id += 1;
+                let code = format!("code-{}", st.next_id);
+                st.codes.insert(code.clone(), (did, device_id));
+                let loc = format!(
+                    "{redirect_uri}?code={}&state={}",
+                    urlencoding::encode(&code),
+                    urlencoding::encode(&oauth_state),
+                );
+                redirect_response(&loc, None)
+            }
+            ("POST", "/token") => {
+                let form: HashMap<String, String> = url::form_urlencoded::parse(&req.body)
+                    .into_owned()
+                    .collect();
+                match form.get("grant_type").map(String::as_str) {
+                    Some("authorization_code") => {
+                        let code = form.get("code").map(String::as_str).unwrap_or("");
+                        let (did, device_id) = st.codes.remove(code).expect("valid auth code");
+                        let next = st.did_to_mxid.len() + 1;
+                        let mxid = st
+                            .did_to_mxid
+                            .entry(did)
+                            .or_insert_with(|| format!("@u{next}:mock.test"))
+                            .clone();
+                        let access = format!("mat_{}", base62(32));
+                        let handle = base62(22);
+                        let refresh = format!("mcr_{handle}_{}", base62(32));
+                        st.access_tokens
+                            .insert(access.clone(), (mxid.clone(), device_id.clone()));
+                        st.refresh_tokens
+                            .insert(refresh.clone(), (mxid, device_id, handle));
+                        json_response(
+                            200,
+                            "OK",
+                            serde_json::json!({
+                                "access_token": access,
+                                "token_type": "Bearer",
+                                "expires_in": 300,
+                                "refresh_token": refresh,
+                            }),
+                        )
+                    }
+                    Some("refresh_token") => {
+                        let rt = form.get("refresh_token").map(String::as_str).unwrap_or("");
+                        let (mxid, device_id, handle) =
+                            st.refresh_tokens.remove(rt).expect("valid refresh token");
+                        let access = format!("mat_{}", base62(32));
+                        let refresh = format!("mcr_{handle}_{}", base62(32));
+                        st.access_tokens
+                            .insert(access.clone(), (mxid.clone(), device_id.clone()));
+                        st.refresh_tokens
+                            .insert(refresh.clone(), (mxid, device_id, handle));
+                        json_response(
+                            200,
+                            "OK",
+                            serde_json::json!({
+                                "access_token": access,
+                                "token_type": "Bearer",
+                                "expires_in": 300,
+                                "refresh_token": refresh,
+                            }),
+                        )
+                    }
+                    other => json_response(
+                        400,
+                        "Bad Request",
+                        serde_json::json!({"error": format!("unsupported_grant_type:{other:?}")}),
+                    ),
+                }
+            }
+            ("GET", "/_matrix/client/v3/account/whoami") => {
+                let token = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|h| h.strip_prefix("Bearer "))
+                    .unwrap_or("");
+                if let Some((mxid, device_id)) = st.access_tokens.get(token) {
+                    json_response(
+                        200,
+                        "OK",
+                        serde_json::json!({"user_id": mxid, "device_id": device_id}),
+                    )
+                } else {
+                    json_response(
+                        401,
+                        "Unauthorized",
+                        serde_json::json!({"errcode": "M_UNKNOWN_TOKEN"}),
+                    )
+                }
+            }
+            ("GET", "/account/nonce") => json_response(
+                200,
+                "OK",
+                serde_json::json!({
+                    "nonce": "acct-nonce",
+                    "expiration_time": "2099-01-01T00:00:00Z",
+                    "resources": [format!("{base}/account")],
+                }),
+            ),
+            ("POST", "/account/wallet") => {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                if let Some(did) = body.get("did").and_then(|v| v.as_str()) {
+                    st.deactivated_dids.insert(did.to_string());
+                }
+                json_response(200, "OK", serde_json::json!({"kind": "deactivated"}))
+            }
+            (method, path) => json_response(
+                404,
+                "Not Found",
+                serde_json::json!({"error": format!("unhandled {method} {path}")}),
+            ),
+        }
+    }
+
+    async fn spawn_mock() -> (Target, Arc<Mutex<MockState>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let state_task = Arc::clone(&state);
+        let base_task = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state_task);
+                let base = base_task.clone();
+                tokio::spawn(async move {
+                    if let Some(req) = read_request(&mut stream).await {
+                        let resp = handle_request(&base, &state, &req);
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+        (
+            Target {
+                server: base.clone(),
+                homeserver: base,
+            },
+            state,
+        )
+    }
+
+    #[tokio::test]
+    async fn mint_all_and_cleanup_stay_within_register_rate_limit_budget() {
+        let (target, mock_state) = spawn_mock().await;
+        let mut minting = Vec::new();
+        let state = mint_all(&target, &mut minting)
+            .await
+            .expect("mint_all succeeds against mock");
+
+        assert_eq!(state.sessions.len(), 7);
+        let (mint_registered, mint_deleted, gone_client_id) = {
+            let st = mock_state.lock().unwrap();
+            let gone = state
+                .session("registration-deleted")
+                .expect("gone session")
+                .client_id
+                .clone();
+            (
+                st.registered_clients.clone(),
+                st.deleted_clients.clone(),
+                gone,
+            )
+        };
+        assert_eq!(
+            mint_registered.len(),
+            2,
+            "mint_all must issue only 2 POST /register calls (shared + gone): {mint_registered:?}"
+        );
+        assert_eq!(mint_deleted, vec![gone_client_id.clone()]);
+        let shared_client_id = mint_registered
+            .iter()
+            .find(|id| *id != &gone_client_id)
+            .expect("shared client id")
+            .clone();
+        for session in &state.sessions {
+            if session.shape == "registration-deleted" {
+                assert_eq!(session.client_id, gone_client_id);
+            } else {
+                assert_eq!(
+                    session.client_id, shared_client_id,
+                    "{} must reuse shared client registration",
+                    session.shape
+                );
+            }
+        }
+
+        // Now verify `run_cleanup` issues only 1 additional POST /register call
+        // across all 7 sessions.
+        let tmp_base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tmp_base.join(format!(
+            "live-upgrade-budget-{}-{}",
+            std::process::id(),
+            base62(8)
+        ));
+        state_dir(&dir, true).unwrap();
+
+        let checks = run_cleanup(&target, &dir, &state).await;
+        assert!(
+            checks.failed.is_empty(),
+            "cleanup failed: {:?}",
+            checks.failed
+        );
+        let (total_registered, deactivated_count, refused_count) = {
+            let st = mock_state.lock().unwrap();
+            (
+                st.registered_clients.len(),
+                st.deactivated_dids.len(),
+                st.refused_sign_ins,
+            )
+        };
+        assert_eq!(
+            total_registered, 3,
+            "cleanup must issue only 1 POST /register call (2 from mint + 1 from cleanup)"
+        );
+        assert_eq!(deactivated_count, 7);
+        assert_eq!(refused_count, 7);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
