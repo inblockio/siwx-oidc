@@ -39,6 +39,8 @@ use serde_json::Value;
 use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Keccak256;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::OnceCell;
 
 // ---------------------------------------------------------------------------
 // Helpers (copied from tests/e2e_msc3861.rs; do NOT edit that file)
@@ -125,6 +127,89 @@ fn parse_query(url: &str) -> HashMap<String, String> {
     parsed.query_pairs().into_owned().collect()
 }
 
+type ClientCache = Mutex<HashMap<(String, String), Arc<OnceCell<(String, String)>>>>;
+
+fn client_cache() -> &'static ClientCache {
+    static CACHE: OnceLock<ClientCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn client_cell(base: &str, redirect_uri: &str) -> Arc<OnceCell<(String, String)>> {
+    let mut guard = client_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry((base.to_string(), redirect_uri.to_string()))
+        .or_insert_with(|| Arc::new(OnceCell::new()))
+        .clone()
+}
+
+/// Register one confidential OIDC client at `{base}/register`, reporting the
+/// HTTP status and body cleanly on any non-success or malformed answer.
+async fn register_confidential_client(
+    http: &Client,
+    base: &str,
+    redirect_uri: &str,
+) -> Result<(String, String), String> {
+    let reg_body = serde_json::json!({
+        "redirect_uris": [redirect_uri],
+        "token_endpoint_auth_method": "client_secret_post",
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+    });
+    let reg_resp = http
+        .post(format!("{}/register", base))
+        .json(&reg_body)
+        .send()
+        .await
+        .map_err(|e| format!("POST {base}/register failed: {e}"))?;
+    let status = reg_resp.status();
+    let body_text = reg_resp
+        .text()
+        .await
+        .map_err(|e| format!("POST {base}/register ({status}) reading body failed: {e}"))?;
+    if !status.is_success() {
+        eprintln!("[e2e] POST {base}/register failed: HTTP {status}: {body_text}");
+        return Err(format!(
+            "POST {base}/register failed with HTTP {status}: {body_text}"
+        ));
+    }
+    let reg_json: Value = serde_json::from_str(&body_text).map_err(|e| {
+        format!("POST {base}/register returned HTTP {status} with non-JSON body ({e}): {body_text}")
+    })?;
+    let client_id = reg_json["client_id"]
+        .as_str()
+        .ok_or_else(|| {
+            format!(
+                "POST {base}/register returned HTTP {status} without string client_id: {body_text}"
+            )
+        })?
+        .to_string();
+    let client_secret = reg_json["client_secret"]
+        .as_str()
+        .ok_or_else(|| {
+            format!("POST {base}/register returned HTTP {status} without string client_secret")
+        })?
+        .to_string();
+    Ok((client_id, client_secret))
+}
+
+/// Cache one registered confidential client per `(base, redirect_uri)` in a
+/// `tokio::sync::OnceCell<(String, String)>` so all teardown logins share a
+/// single `POST /register` (respecting prod Caddy's 5/min `/register` budget);
+/// none of the teardown tests mutates or deletes the client registration.
+async fn cached_confidential_client(
+    http: &Client,
+    base: &str,
+    redirect_uri: &str,
+) -> Result<(String, String), String> {
+    let cell = client_cell(base, redirect_uri);
+    let (client_id, client_secret) = cell
+        .get_or_try_init(|| register_confidential_client(http, base, redirect_uri))
+        .await?;
+    Ok((client_id.clone(), client_secret.clone()))
+}
+
 /// Perform a full OIDC auth flow with the given key and return
 /// `(access_token, device_id, whoami_status)`.
 ///
@@ -142,21 +227,9 @@ async fn login_with_key(
     let http = Client::new();
 
     let redirect_uri = format!("{}/callback", base);
-    let reg_body = serde_json::json!({
-        "redirect_uris": [&redirect_uri],
-        "token_endpoint_auth_method": "client_secret_post",
-        "grant_types": ["authorization_code"],
-        "response_types": ["code"],
-    });
-    let reg_resp = http
-        .post(format!("{}/register", base))
-        .json(&reg_body)
-        .send()
+    let (client_id, client_secret) = cached_confidential_client(&http, &base, &redirect_uri)
         .await
-        .unwrap();
-    let reg_json: Value = reg_resp.json().await.unwrap();
-    let client_id = reg_json["client_id"].as_str().unwrap().to_string();
-    let client_secret = reg_json["client_secret"].as_str().unwrap().to_string();
+        .unwrap_or_else(|e| panic!("{e}"));
 
     let (code_verifier, code_challenge) = pkce_pair();
     let state = "teardown_state";
@@ -800,4 +873,175 @@ async fn logout_all_invalidates_all_sessions_without_deactivating() {
         },
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Hermetic unit tests for confidential client registration caching
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end;
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+        (header_text, body)
+    }
+
+    async fn spawn_register_mock<F>(handler: F) -> (String, Arc<AtomicUsize>)
+    where
+        F: Fn(usize, &Value) -> (u16, &'static str, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_task);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_request(&mut stream).await;
+                    let first_line = headers.lines().next().unwrap_or("");
+                    assert!(
+                        first_line.starts_with("POST /register "),
+                        "unexpected request line: {first_line}"
+                    );
+                    let req_json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (code, reason, resp_json) = handler(n, &req_json);
+                    let resp_body = resp_json.to_string();
+                    let raw = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base, hits)
+    }
+
+    #[tokio::test]
+    async fn confidential_client_cache_reuses_single_register_per_base_and_redirect() {
+        let (base, hits) = spawn_register_mock(|n, req| {
+            assert_eq!(req["token_endpoint_auth_method"], "client_secret_post");
+            (
+                201,
+                "Created",
+                serde_json::json!({
+                    "client_id": format!("cid-{n}"),
+                    "client_secret": format!("csec-{n}"),
+                }),
+            )
+        })
+        .await;
+
+        let http = Client::new();
+        let redirect_a = format!("{base}/callback");
+        // Simulate 3 concurrent teardown tests + 3 subsequent logins sharing
+        // the same `(base, redirect_uri)` key.
+        let (r1, r2, r3) = tokio::join!(
+            cached_confidential_client(&http, &base, &redirect_a),
+            cached_confidential_client(&http, &base, &redirect_a),
+            cached_confidential_client(&http, &base, &redirect_a),
+        );
+        let r4 = cached_confidential_client(&http, &base, &redirect_a).await;
+        let r5 = cached_confidential_client(&http, &base, &redirect_a).await;
+        let r6 = cached_confidential_client(&http, &base, &redirect_a).await;
+
+        let expected = r1.unwrap();
+        for other in [r2, r3, r4, r5, r6] {
+            assert_eq!(other.unwrap(), expected);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A distinct redirect_uri gets its own cached client registration.
+        let redirect_b = format!("{base}/other-callback");
+        let distinct = cached_confidential_client(&http, &base, &redirect_b)
+            .await
+            .unwrap();
+        assert_ne!(distinct, expected);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn confidential_client_register_reports_http_status_and_body_on_error() {
+        let (base, hits) = spawn_register_mock(|n, _| {
+            if n == 1 {
+                (
+                    429,
+                    "Too Many Requests",
+                    serde_json::json!({"error": "rate_limited", "detail": "siwx_register"}),
+                )
+            } else {
+                (
+                    201,
+                    "Created",
+                    serde_json::json!({
+                        "client_id": "cid-ok",
+                        "client_secret": "csec-ok",
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let http = Client::new();
+        let redirect = format!("{base}/callback");
+        let err = cached_confidential_client(&http, &base, &redirect)
+            .await
+            .unwrap_err();
+        assert!(err.contains("429"), "missing status in error: {err}");
+        assert!(
+            err.contains("rate_limited"),
+            "missing body detail in error: {err}"
+        );
+
+        // Failed registration must not poison the OnceCell; next call succeeds
+        // and subsequent calls reuse the cached client.
+        let ok1 = cached_confidential_client(&http, &base, &redirect)
+            .await
+            .unwrap();
+        let ok2 = cached_confidential_client(&http, &base, &redirect)
+            .await
+            .unwrap();
+        assert_eq!(ok1, ("cid-ok".to_string(), "csec-ok".to_string()));
+        assert_eq!(ok2, ok1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
 }
