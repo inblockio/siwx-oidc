@@ -4,6 +4,7 @@
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
+use siwx_oidc::db::meeting_delete::Job;
 use siwx_oidc::guest_room_audit::valid_room_id;
 
 use crate::admin_token::MATRIX_API_SCOPE;
@@ -126,7 +127,8 @@ pub struct RoomFacts<'a> {
     pub details: &'a Value,
 }
 
-/// A room that may be erased. Only [`judge`] makes one.
+/// A room that may be erased. Only [`judge`] makes one, or a job whose leave was asked
+/// for, which is a room [`judge`] passed twice.
 #[derive(Debug)]
 pub struct ErasableRoom {
     room_id: String,
@@ -135,6 +137,14 @@ pub struct ErasableRoom {
 impl ErasableRoom {
     pub fn room_id(&self) -> &str {
         &self.room_id
+    }
+
+    /// The room of a job that may no longer be refused; `None` before that.
+    #[allow(dead_code)] // The worker is the first user.
+    pub fn from_job(job: &Job) -> Option<Self> {
+        job.leave_asked().then(|| Self {
+            room_id: job.room_id().to_string(),
+        })
     }
 
     /// For the tests of the calls to Synapse.

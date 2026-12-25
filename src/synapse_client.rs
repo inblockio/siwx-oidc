@@ -5224,4 +5224,26 @@ mod tests {
         assert!(!out.contains("abc"), "no room id in the log: {out}");
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn room_delete_takes_a_job_only_once_its_leave_is_asked() {
+        use siwx_oidc::db::meeting_delete::{create, get, mark_asked, Created, NewJob};
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let room = format!("!{id}:example.org");
+        let new = NewJob {
+            room_id: &room,
+            caller: &id,
+            creator: "@host:example.org",
+        };
+        let Created::New(job) = create(&db, &new).await.unwrap() else {
+            panic!("a new room");
+        };
+        assert!(ErasableRoom::from_job(&job).is_none());
+        assert!(mark_asked(&db, &room).await.unwrap());
+        let job = get(&db, &room).await.unwrap().unwrap();
+        assert_eq!(ErasableRoom::from_job(&job).unwrap().room_id(), room);
+    }
 }
