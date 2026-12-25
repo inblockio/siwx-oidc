@@ -5242,7 +5242,7 @@ mod tests {
             panic!("a new room");
         };
         assert!(ErasableRoom::from_job(&job).is_none());
-        assert!(mark_asked(&db, &room).await.unwrap());
+        assert!(mark_asked(&db, &room, job.id()).await.unwrap());
         let job = get(&db, &room).await.unwrap().unwrap();
         assert_eq!(ErasableRoom::from_job(&job).unwrap().room_id(), room);
     }

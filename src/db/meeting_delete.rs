@@ -2,7 +2,7 @@
 //!
 //! | Key | Holds |
 //! |---|---|
-//! | `meeting:delete:job/{sha256(room_id)}` | HASH: `room_id`, `caller` (username), `creator` (Matrix user id), `state`, `leave_asked`, `empty_since`, `purge_id`, `tries`, `created_at`, `changed_at` |
+//! | `meeting:delete:job/{sha256(room_id)}` | HASH: `id` (random, per job), `room_id`, `caller` (username), `creator` (Matrix user id), `state`, `leave_asked`, `empty_since`, `purge_id`, `tries`, `created_at`, `changed_at` |
 //! | `meeting:delete:due` | ZSET `sha -> when the worker looks next`, unfinished jobs only |
 //! | `meeting:delete:by_caller/{username}` | SET of the sha of this person's jobs |
 //! | `meeting:delete:lease/{sha}` | the worker's owner token, with a `PX` lifetime |
@@ -74,6 +74,7 @@ impl JobState {
 /// `leave_asked` cannot be made up.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Job {
+    id: String,
     room_id: String,
     caller: String,
     creator: String,
@@ -98,6 +99,10 @@ impl std::fmt::Debug for Job {
 }
 
 impl Job {
+    /// Random per job: a later job of the same room has another.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     pub fn room_id(&self) -> &str {
         &self.room_id
     }
@@ -146,6 +151,7 @@ impl Job {
             h.remove(field)
                 .ok_or_else(|| anyhow!("meeting delete job: no {field}"))
         };
+        let id = text("id")?;
         let room_id = text("room_id")?;
         let caller = text("caller")?;
         let creator = text("creator")?;
@@ -153,6 +159,7 @@ impl Job {
         let created_at = number(text("created_at")?)?;
         let changed_at = number(text("changed_at")?)?;
         Ok(Self {
+            id,
             room_id,
             caller,
             creator,
@@ -189,7 +196,7 @@ pub enum Created {
 }
 
 /// `KEYS`: 1 job, 2 due set, 3 the caller's set. `ARGV`: 1 sha, 2 room id, 3 caller,
-/// 4 creator, 5 grace seconds, 6 caller-set prefix. Writes only if there is no job or a
+/// 4 creator, 5 grace seconds, 6 caller-set prefix, 7 job id. Writes only if there is no job or a
 /// refused one. Returns `{1 if written, the job that stands}`.
 const CREATE: &str = r#"
 local state = redis.call('HGET', KEYS[1], 'state')
@@ -198,17 +205,18 @@ local old = redis.call('HGET', KEYS[1], 'caller')
 if old then redis.call('SREM', ARGV[6] .. old, ARGV[1]) end
 local now = tonumber(redis.call('TIME')[1])
 redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'room_id', ARGV[2], 'caller', ARGV[3], 'creator', ARGV[4],
+redis.call('HSET', KEYS[1], 'id', ARGV[7], 'room_id', ARGV[2], 'caller', ARGV[3], 'creator', ARGV[4],
   'state', 'asked', 'created_at', now, 'changed_at', now)
 redis.call('ZADD', KEYS[2], now + tonumber(ARGV[5]), ARGV[1])
 redis.call('SADD', KEYS[3], ARGV[1])
 return {1, redis.call('HGETALL', KEYS[1])}
 "#;
 
-/// `KEYS`: 1 job, 2 due set. `ARGV`: 1 sha. Only over `asked`: a request that comes late
-/// does not revive a refused job.
+/// `KEYS`: 1 job, 2 due set. `ARGV`: 1 sha, 2 job id. Only over `asked` and only its own
+/// job: a request that comes late revives no refused job and touches no newer one.
 const MARK_ASKED: &str = r#"
 if redis.call('HGET', KEYS[1], 'state') ~= 'asked' then return 0 end
+if redis.call('HGET', KEYS[1], 'id') ~= ARGV[2] then return 0 end
 local now = tonumber(redis.call('TIME')[1])
 redis.call('HSET', KEYS[1], 'state', 'closing', 'leave_asked', '1', 'changed_at', now)
 redis.call('ZADD', KEYS[2], now, ARGV[1])
@@ -216,10 +224,11 @@ return 1
 "#;
 
 /// End a job. `KEYS`: 1 job, 2 due set, 3 lease. `ARGV`: 1 sha, 2 the state it must be
-/// in, 3 the state it gets, 4 seconds it is kept. A job with `leave_asked` is never
-/// refused.
+/// in, 3 the state it gets, 4 seconds it is kept, 5 the job id it must have, empty for
+/// any. A job with `leave_asked` is never refused.
 const END: &str = r#"
 if redis.call('HGET', KEYS[1], 'state') ~= ARGV[2] then return 0 end
+if ARGV[5] ~= '' and redis.call('HGET', KEYS[1], 'id') ~= ARGV[5] then return 0 end
 if ARGV[3] == 'refused' and redis.call('HEXISTS', KEYS[1], 'leave_asked') == 1 then return 0 end
 redis.call('HSET', KEYS[1], 'state', ARGV[3], 'changed_at', redis.call('TIME')[1])
 redis.call('EXPIRE', KEYS[1], ARGV[4])
@@ -348,6 +357,7 @@ pub async fn create(db: &RedisClient, new: &NewJob<'_>) -> Result<Created> {
             new.creator,
             &ASKED_GRACE_SECS.to_string(),
             BY_CALLER_PREFIX,
+            &uuid::Uuid::new_v4().simple().to_string(),
         ],
     )
     .await?;
@@ -378,18 +388,24 @@ pub async fn get(db: &RedisClient, room_id: &str) -> Result<Option<Job>> {
 }
 
 /// `asked` to `closing`, with `leave_asked`. Call it before the first call to Synapse,
-/// and call Synapse only on `true`.
-pub async fn mark_asked(db: &RedisClient, room_id: &str) -> Result<bool> {
+/// and call Synapse only on `true`. `false` also when the job that stands is not `job_id`.
+pub async fn mark_asked(db: &RedisClient, room_id: &str, job_id: &str) -> Result<bool> {
     eval(
         db,
         MARK_ASKED,
         &[&job_key(room_id), DUE_KEY],
-        &[&sha(room_id)],
+        &[&sha(room_id), job_id],
     )
     .await
 }
 
-async fn end(db: &RedisClient, room_id: &str, from: JobState, to: JobState) -> Result<bool> {
+async fn end(
+    db: &RedisClient,
+    room_id: &str,
+    from: JobState,
+    to: JobState,
+    job_id: &str,
+) -> Result<bool> {
     eval(
         db,
         END,
@@ -399,19 +415,20 @@ async fn end(db: &RedisClient, room_id: &str, from: JobState, to: JobState) -> R
             from.as_str(),
             to.as_str(),
             &FINISHED_TTL_SECS.to_string(),
+            job_id,
         ],
     )
     .await
 }
 
-/// `asked` to `refused`. Never once `leave_asked` stands.
-pub async fn refuse(db: &RedisClient, room_id: &str) -> Result<bool> {
-    end(db, room_id, JobState::Asked, JobState::Refused).await
+/// `asked` to `refused` for the job `job_id`. Never once `leave_asked` stands.
+pub async fn refuse(db: &RedisClient, room_id: &str, job_id: &str) -> Result<bool> {
+    end(db, room_id, JobState::Asked, JobState::Refused, job_id).await
 }
 
 /// `closing` to `erased`.
 pub async fn finish(db: &RedisClient, room_id: &str) -> Result<bool> {
-    end(db, room_id, JobState::Closing, JobState::Erased).await
+    end(db, room_id, JobState::Closing, JobState::Erased, "").await
 }
 
 /// Note whether anybody local is joined, for a `closing` job: the first "nobody" sets
@@ -556,7 +573,12 @@ mod tests {
         }
         async fn closing(&self) {
             self.create().await;
-            assert!(mark_asked(&self.db, &self.room).await.unwrap());
+            assert!(mark_asked(&self.db, &self.room, &self.id().await).await.unwrap());
+        }
+        /// The id of the job that stands, empty if none does.
+        async fn id(&self) -> String {
+            let job = get(&self.db, &self.room).await.unwrap();
+            job.map_or_else(String::new, |j| j.id().to_string())
         }
         async fn job(&self) -> Job {
             get(&self.db, &self.room).await.unwrap().expect("a job")
@@ -637,7 +659,7 @@ mod tests {
 
         raw::<()>(&e.db, &["DEL", &job_key(&e.room)]).await;
         e.create().await;
-        assert!(refuse(&e.db, &e.room).await.unwrap());
+        assert!(refuse(&e.db, &e.room, &e.id().await).await.unwrap());
         let other = format!("{}-second", e.caller);
         let second = NewJob {
             caller: &other,
@@ -658,28 +680,54 @@ mod tests {
     async fn a_slow_request_does_not_revive_a_refused_job() {
         let Some(e) = env().await else { return };
         e.create().await;
-        assert!(refuse(&e.db, &e.room).await.unwrap());
-        assert!(!mark_asked(&e.db, &e.room).await.unwrap());
+        assert!(refuse(&e.db, &e.room, &e.id().await).await.unwrap());
+        assert!(!mark_asked(&e.db, &e.room, &e.id().await).await.unwrap());
         let job = e.job().await;
         assert_eq!((job.state(), job.leave_asked()), (JobState::Refused, false));
         assert_eq!(e.due_at().await, None);
     }
 
+    /// A request that hung: its job was refused and a second request made a new one.
+    async fn late_and_newer(e: &Env) -> (String, Job) {
+        e.create().await;
+        let late = e.id().await;
+        assert!(refuse(&e.db, &e.room, &late).await.unwrap());
+        e.create().await;
+        (late, e.job().await)
+    }
+
+    #[tokio::test]
+    async fn a_late_request_does_not_touch_a_newer_job_by_mark_asked() {
+        let Some(e) = env().await else { return };
+        let (late, newer) = late_and_newer(&e).await;
+        assert_ne!(late, newer.id());
+        assert!(!mark_asked(&e.db, &e.room, &late).await.unwrap());
+        assert_eq!(e.job().await, newer);
+    }
+
+    #[tokio::test]
+    async fn a_late_request_does_not_touch_a_newer_job_by_refuse() {
+        let Some(e) = env().await else { return };
+        let (late, newer) = late_and_newer(&e).await;
+        assert!(!refuse(&e.db, &e.room, &late).await.unwrap());
+        assert_eq!(e.job().await, newer);
+    }
+
     #[tokio::test]
     async fn mark_asked_only_while_asked_and_then_never_refused() {
         let Some(e) = env().await else { return };
-        assert!(!mark_asked(&e.db, &e.room).await.unwrap(), "no job");
+        assert!(!mark_asked(&e.db, &e.room, &e.id().await).await.unwrap(), "no job");
         assert!(get(&e.db, &e.room).await.unwrap().is_none());
         e.closing().await;
         let job = e.job().await;
         assert_eq!((job.state(), job.leave_asked()), (JobState::Closing, true));
         assert!(e.due_at().await.unwrap() <= now(&e.db).await);
-        assert!(!mark_asked(&e.db, &e.room).await.unwrap());
-        assert!(!refuse(&e.db, &e.room).await.unwrap());
+        assert!(!mark_asked(&e.db, &e.room, &e.id().await).await.unwrap());
+        assert!(!refuse(&e.db, &e.room, &e.id().await).await.unwrap());
         assert_eq!(e.job().await.state(), JobState::Closing);
         // The mark alone forbids refusing, whatever the state says.
         raw::<()>(&e.db, &["HSET", &job_key(&e.room), "state", "asked"]).await;
-        assert!(!refuse(&e.db, &e.room).await.unwrap());
+        assert!(!refuse(&e.db, &e.room, &e.id().await).await.unwrap());
     }
 
     #[tokio::test]
@@ -688,7 +736,7 @@ mod tests {
         e.create().await;
         assert_eq!(note_empty(&e.db, &e.room, true).await.unwrap(), None);
         assert_eq!(e.job().await.empty_since(), None, "not while asked");
-        assert!(mark_asked(&e.db, &e.room).await.unwrap());
+        assert!(mark_asked(&e.db, &e.room, &e.id().await).await.unwrap());
         assert_eq!(note_empty(&e.db, &e.room, true).await.unwrap(), Some(0));
         let since = e.job().await.empty_since().expect("set");
         assert!((now(&e.db).await - since).abs() <= 2);
@@ -707,7 +755,7 @@ mod tests {
         e.create().await;
         assert!(!note_purge(&e.db, &e.room, "d1").await.unwrap());
         assert!(!finish(&e.db, &e.room).await.unwrap());
-        assert!(mark_asked(&e.db, &e.room).await.unwrap());
+        assert!(mark_asked(&e.db, &e.room, &e.id().await).await.unwrap());
         assert!(note_purge(&e.db, &e.room, "d1").await.unwrap());
         assert!(note_purge(&e.db, &e.room, "d2").await.unwrap());
         assert_eq!(e.job().await.purge_id(), Some("d2"));
@@ -731,7 +779,7 @@ mod tests {
         let week = FINISHED_TTL_SECS as i64;
         e.create().await;
         assert_eq!(e.ttl().await, -1);
-        assert!(mark_asked(&e.db, &e.room).await.unwrap());
+        assert!(mark_asked(&e.db, &e.room, &e.id().await).await.unwrap());
         assert_eq!(e.ttl().await, -1);
         note_empty(&e.db, &e.room, true).await.unwrap();
         assert_eq!(e.ttl().await, -1);
@@ -750,7 +798,7 @@ mod tests {
 
         raw::<()>(&e.db, &["DEL", &job_key(&e.room)]).await;
         e.create().await;
-        refuse(&e.db, &e.room).await.unwrap();
+        refuse(&e.db, &e.room, &e.id().await).await.unwrap();
         assert!((week - 5..=week).contains(&e.ttl().await));
         e.create().await;
         assert_eq!(e.ttl().await, -1, "written over a refused one");
