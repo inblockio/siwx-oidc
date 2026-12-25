@@ -15,7 +15,7 @@
 //! | `guest_reap` | the reaper, per teardown | `reason`, `outcome`, `attempts` |
 //! | `guest_control_changed` | the reaper, when `guest:control` or `guest:banned_hosts` differ from the last tick | `disabled`, `reap_before`, `banned_hosts` |
 //! | `guest_orphan` | the orphan scan | `localpart` |
-//! | `meeting_delete` | `POST /guest/meetings/delete`, once the caller is known, and the delete worker | `step` (`accepted`, `refused`, `erased`, `stuck`), `code` (refused only), `caller`, `room`, `creator` (both once known), `secs` (erased, stuck), `failed_to_kick_users` (stuck) |
+//! | `meeting_delete` | `POST /guest/meetings/delete`, once the caller is known, and the delete worker | `step` (`accepted`, `refused`, `erased`, `stuck`), `reason` (refused only), `caller`, `room`, `creator` (both once known), `secs` (erased, stuck), `failed_to_kick_users` (stuck) |
 //! | `guest_claimed` | `POST /guest/claim/finish`, at the commit | `localpart`, `invite_id`, `credential` (fingerprint) |
 //!
 //! Alerts: `reaping_stuck`,
@@ -55,8 +55,13 @@ pub fn meeting_delete_accepted(caller: &str, room: &str, creator: &str) {
     info!(target: "guest_audit", event = "meeting_delete", step = "accepted", caller, room, creator);
 }
 
-pub fn meeting_delete_refused(code: &str, caller: &str, room: Option<&str>, creator: Option<&str>) {
-    info!(target: "guest_audit", event = "meeting_delete", step = "refused", code, caller, room, creator);
+pub fn meeting_delete_refused(
+    reason: &str,
+    caller: &str,
+    room: Option<&str>,
+    creator: Option<&str>,
+) {
+    info!(target: "guest_audit", event = "meeting_delete", step = "refused", reason, caller, room, creator);
 }
 
 /// The room is gone. `secs` since the request.

@@ -105,7 +105,13 @@ impl DeleteWorker {
 
     /// Claim the due jobs and take one step for each. Returns how many were claimed.
     pub async fn tick(&self, stop: &watch::Receiver<bool>) -> usize {
-        let claimed = match job::claim_due(&self.redis, &self.owner, self.policy.batch).await {
+        let mut stopping = stop.clone();
+        let claimed = tokio::select! {
+            claimed = job::claim_due(&self.redis, &self.owner, self.policy.batch) => claimed,
+            // Redis may not answer. A lease that was just taken expires.
+            () = stopped(&mut stopping) => return 0,
+        };
+        let claimed = match claimed {
             Ok(claimed) => claimed,
             Err(e) => {
                 warn!(error = %e, "meeting delete worker: the jobs cannot be read");
@@ -241,16 +247,12 @@ impl DeleteWorker {
             .unwrap_or(0);
         self.warn_if_stuck(job, kicks_failed).await;
         let tasks = tasks.map_err(|_| "tasks")?;
-        let details = self
+        // An answer that is missing or odd never means that nobody is in.
+        let joined = self
             .synapse
-            .room_details(room)
+            .room_joined_count(room)
             .await
-            .map_err(|_| "details")?;
-        // A count that is missing or odd never means that nobody is in.
-        let joined = match &details {
-            Some(d) => Some(d["joined_local_members"].as_u64().ok_or("joined")?),
-            None => None,
-        };
+            .map_err(|_| "members")?;
         let empty_secs = match joined {
             Some(n) => job::note_empty(&self.redis, room, n == 0)
                 .await
@@ -567,11 +569,21 @@ mod tests {
                 if path.ends_with("/state") {
                     return reply(200, json!({"state": events(&room, w.ended)}));
                 }
-                let mut details = json!({"room_id": room, "public": false});
-                if !w.joined.is_null() {
-                    details["joined_local_members"] = w.joined.clone();
+                if path.ends_with("/members") {
+                    let names: Vec<String> = (0..w.joined.as_u64().unwrap_or(0))
+                        .map(|n| format!("@m{n}:{SERVER}"))
+                        .collect();
+                    let mut members = json!({ "members": names });
+                    if !w.joined.is_null() {
+                        members["total"] = w.joined.clone();
+                    }
+                    return reply(200, members);
                 }
-                reply(200, details)
+                // The count in the details is a statistic of Synapse, and here it hangs.
+                reply(
+                    200,
+                    json!({"room_id": room, "public": false, "joined_local_members": 1}),
+                )
             }
         });
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1029,6 +1041,24 @@ mod tests {
             .expect("stops")
             .unwrap();
         assert!(e.redis.get_raw(&lease).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_a_redis_that_does_not_answer() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", silent.local_addr().unwrap());
+        let redis = RedisClient::new(&url.parse().unwrap()).await.unwrap();
+        let synapse = Arc::new(SynapseClient::new("http://127.0.0.1:1", "secret"));
+        let worker = DeleteWorker::from_config(&config(), redis, Some(synapse)).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(worker.run(stopped));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("stops at once")
+            .unwrap();
     }
 
     #[tokio::test]

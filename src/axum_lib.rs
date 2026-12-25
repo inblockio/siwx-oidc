@@ -2382,18 +2382,20 @@ pub async fn main() {
         })
         .await
         .unwrap();
-    if let Some((task, grace)) = reaper_task {
-        let _ = tokio::time::timeout(grace + Duration::from_secs(1), task).await;
-    }
-    if let Some((task, grace)) = delete_task {
-        let _ = tokio::time::timeout(grace + Duration::from_secs(1), task).await;
-    }
-    if let Some(task) = orphan_task {
-        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-    }
-    if let Some(task) = device_reaper_task {
-        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-    }
+    // Side by side: together they take as long as the slowest, not the sum. Docker kills
+    // the container ten seconds after the signal.
+    let ends = |task: Option<(tokio::task::JoinHandle<()>, Duration)>| async move {
+        if let Some((task, grace)) = task {
+            let _ = tokio::time::timeout(grace + Duration::from_secs(1), task).await;
+        }
+    };
+    let at_once = |task| (task, Duration::ZERO);
+    tokio::join!(
+        ends(reaper_task),
+        ends(delete_task),
+        ends(orphan_task.map(at_once)),
+        ends(device_reaper_task.map(at_once)),
+    );
 }
 
 /// Request logging: one `info!` line per request (method and path) and one per

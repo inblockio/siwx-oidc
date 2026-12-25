@@ -1720,7 +1720,7 @@ paths:
         "404": { description: "`not_found`: no such room, the caller is not in it, or somebody else deletes it. The three look alike." }
         "409": { description: "`room_version`, `not_a_meeting`, `meeting_open`, `remote_members`, `room_federates`, `room_type`, `room_upgraded`, `room_join_rule`, `room_alias`, `room_public` or `too_many_members`. The room was not touched; its guest links may be ended." }
         "429": { description: "`rate_limited`, with `Retry-After`: 20 new deletions an hour per person, 60 for the server." }
-        "503": { description: "`disabled`, `guest_unavailable`, or `unavailable`: something could not be read, so nothing was deleted; repeat the call." }
+        "503": { description: "`disabled`, `guest_unavailable`, or `unavailable`: something could not be read or stored. Mostly nothing was deleted, but the deletion may also have been accepted and go on by itself; the GET shows it. Repeating the call is harmless." }
     get:
       tags: [Guest]
       operationId: guestListDeletions

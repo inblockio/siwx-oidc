@@ -2075,9 +2075,49 @@ impl SynapseClient {
     /// What Synapse says about one room (`GET /_synapse/admin/v1/rooms/{id}`), or `None`
     /// for Synapse's own 404. Any other 404 (a proxy, a wrong path) says nothing about
     /// the room and is an error. Logs as [`room_state`](Self::room_state) does.
+    ///
+    /// Its member counts are statistics that Synapse fills in the background; who is in
+    /// the room now says [`room_joined_count`](Self::room_joined_count).
     pub async fn room_details(&self, room_id: &str) -> Result<Option<serde_json::Value>> {
+        let Some(body) = self.room_read(room_id, "", "room_details").await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&body)
+            .map(Some)
+            .context("room_details: invalid JSON")
+    }
+
+    /// How many are joined to a room now (`GET /_synapse/admin/v1/rooms/{id}/members`),
+    /// or `None` for Synapse's own 404.
+    pub async fn room_joined_count(&self, room_id: &str) -> Result<Option<u64>> {
+        #[derive(Deserialize)]
+        struct Members {
+            members: Vec<serde::de::IgnoredAny>,
+            total: u64,
+        }
+        let Some(body) = self
+            .room_read(room_id, "/members", "room_joined_count")
+            .await?
+        else {
+            return Ok(None);
+        };
+        // `serde_json`'s error names a position, never the content.
+        let m: Members = serde_json::from_str(&body).context("room_joined_count: invalid JSON")?;
+        if m.members.len() as u64 != m.total {
+            anyhow::bail!("room_joined_count: the list and its total differ");
+        }
+        Ok(Some(m.total))
+    }
+
+    /// One admin read of a room: the body, or `None` for Synapse's own 404.
+    async fn room_read(
+        &self,
+        room_id: &str,
+        path: &str,
+        what: &'static str,
+    ) -> Result<Option<String>> {
         let url = format!(
-            "{}/_synapse/admin/v1/rooms/{}",
+            "{}/_synapse/admin/v1/rooms/{}{path}",
             self.endpoint,
             urlencoding::encode(room_id)
         );
@@ -2086,21 +2126,19 @@ impl SynapseClient {
             .admin_request(|http, token| http.get(&url).bearer_auth(token))
             .await
             .map_err(without_url)
-            .context("room_details: request failed")?;
+            .with_context(|| format!("{what}: request failed"))?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let status = resp.status;
         if status == reqwest::StatusCode::NOT_FOUND && is_synapse_not_found(&resp.body) {
-            debug!(%status, elapsed_ms, "room_details: room unknown");
+            debug!(%status, elapsed_ms, "{what}: room unknown");
             return Ok(None);
         }
         if !status.is_success() {
-            warn!(%status, elapsed_ms, "room_details failed");
-            anyhow::bail!("room_details: HTTP {status}{}", admin_status_hint(status));
+            warn!(%status, elapsed_ms, "{what} failed");
+            anyhow::bail!("{what}: HTTP {status}{}", admin_status_hint(status));
         }
-        debug!(%status, elapsed_ms, "room_details read");
-        serde_json::from_str(&resp.body)
-            .map(Some)
-            .context("room_details: invalid JSON")
+        debug!(%status, elapsed_ms, "{what} read");
+        Ok(Some(resp.body))
     }
 
     /// Ask Synapse to start a delete task for a room
@@ -5047,6 +5085,38 @@ mod tests {
         assert!(out.contains("room_details failed"), "{out}");
         assert!(!out.contains(ROOM_SECRET), "no body in the log: {out}");
         assert!(!out.contains("abc"), "no room id in the log: {out}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn room_joined_count_is_the_live_list_or_an_error() {
+        let Some((client, log, handle)) = room_mock(vec![
+            reply(200, json!({"members": ["@a:x", "@b:x"], "total": 2})),
+            reply(200, json!({"members": [], "total": 0})),
+            reply(
+                404,
+                json!({"errcode": "M_NOT_FOUND", "error": "Room not found"}),
+            ),
+            reply(404, json!({"errcode": "M_UNRECOGNIZED"})),
+            reply(200, json!({"members": ["@a:x"], "total": 0})),
+            reply(200, json!({"members": []})),
+            reply(200, json!({"total": 0})),
+            reply(502, json!({})),
+        ])
+        .await
+        else {
+            return;
+        };
+        assert_eq!(client.room_joined_count(DOOMED).await.unwrap(), Some(2));
+        assert_eq!(client.room_joined_count(DOOMED).await.unwrap(), Some(0));
+        assert_eq!(client.room_joined_count(DOOMED).await.unwrap(), None);
+        for odd in ["other 404", "total differs", "no total", "no list", "502"] {
+            assert!(client.room_joined_count(DOOMED).await.is_err(), "{odd}");
+        }
+        assert_eq!(
+            log.lock().unwrap()[0].path,
+            format!("/_synapse/admin/v1/rooms/{DOOMED_PATH}/members")
+        );
         handle.abort();
     }
 
