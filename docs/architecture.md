@@ -224,7 +224,7 @@ loses them. Troubleshooting commands: [troubleshooting.md](troubleshooting.md).
 
 ## Logging
 
-`tracing` with an `EnvFilter` (default `siwx_oidc=info,tower_http=info,warn`, overridden by
+`tracing` with an `EnvFilter` (default `siwx_oidc=info,tower_http=info,guest_audit=info,warn`, overridden by
 `RUST_LOG`) and a human-readable or JSON formatter. Every request and response is logged with
 method, path (never the query), status and latency. Credentials appear in logs only as
 fingerprints. Level rules: [AGENTS.md](../AGENTS.md#logging-conventions);

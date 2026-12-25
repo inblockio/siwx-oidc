@@ -1816,6 +1816,10 @@ fn prune_static_clients_in_background(redis_client: &RedisClient) {
     });
 }
 
+/// What is logged without `RUST_LOG`. The audit events have a target of their own, which
+/// `siwx_oidc=info` does not cover.
+const DEFAULT_LOG_FILTER: &str = "siwx_oidc=info,tower_http=info,guest_audit=info,warn";
+
 pub async fn main() {
     // Precedence and the naming contract (SIWXOIDC_ / siwx-oidc.toml, with the
     // legacy SIWEOIDC_ / siwe-oidc.toml still read) live in `config::figment`.
@@ -1823,8 +1827,8 @@ pub async fn main() {
     let mut config = figment.extract::<config::Config>().unwrap();
     let legacy_names = config::LegacyNames::detect(&figment);
 
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("siwx_oidc=info,tower_http=info,warn"));
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 
     match config.log_format.as_str() {
         "json" => {
@@ -5475,5 +5479,24 @@ mod link_guest_cookie_isolation_tests {
         assert_eq!(ordinary_entry.did, ordinary_did);
 
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod default_log_filter_tests {
+    use super::DEFAULT_LOG_FILTER;
+    use tracing::{enabled, Level};
+    use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn the_audit_events_are_logged_without_rust_log() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(DEFAULT_LOG_FILTER))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(enabled!(target: "guest_audit", Level::INFO));
+            assert!(!enabled!(target: "guest_audit", Level::DEBUG));
+            assert!(!enabled!(target: "another_crate", Level::INFO));
+        });
     }
 }
