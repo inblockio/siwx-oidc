@@ -272,7 +272,9 @@ impl DeleteWorker {
             .map(|t| t.status);
         let ended_badly =
             |s: DeleteStatus| matches!(s, DeleteStatus::Failed | DeleteStatus::Cancelled);
-        if ours.is_some_and(ended_badly) {
+        // A complete purge whose room is still there erased nothing.
+        let erased_nothing = joined.is_some() && ours == Some(DeleteStatus::Complete);
+        if ours.is_some_and(ended_badly) || erased_nothing {
             // Forgotten, so that this failure counts once.
             job::note_purge(&self.redis, room, "")
                 .await
@@ -376,9 +378,11 @@ async fn stopped(rx: &mut watch::Receiver<bool>) {
 mod tests {
     //! Against a real Redis and a Synapse stand-in that keeps a state: whether the room
     //! exists, how many are joined, and tasks that run for a few reads.
+    use super::super::meeting_delete::tests::{invite_state, invite_with_guest};
     use super::*;
     use crate::synapse_client::SynapseClient;
     use serde_json::{json, Value};
+    use siwx_oidc::db::guest_records::DUE_KEY as GUEST_DUE_KEY;
     use siwx_oidc::db::meeting_delete::NewJob;
     use siwx_oidc::test_support::LogCapture;
     use std::sync::Mutex;
@@ -412,6 +416,8 @@ mod tests {
         /// The next deletes are answered with this: 400 starts nothing, 504 starts the
         /// task and loses the answer.
         next_answer: Vec<u16>,
+        /// So many purges end `complete` and leave the room there.
+        kept: usize,
         /// How many cannot be made to leave.
         unkickable: u64,
         /// How long every delete status read takes.
@@ -439,6 +445,10 @@ mod tests {
                     continue;
                 }
                 if t.purge {
+                    if self.kept > 0 {
+                        self.kept -= 1;
+                        continue;
+                    }
                     self.exists = false;
                     self.joined = json!(0);
                 } else {
@@ -808,6 +818,60 @@ mod tests {
             assert_eq!(e.world().purges(), 2, "{end}");
             assert_eq!(e.job_tries().await, 1, "one failure counts once");
         }
+    }
+
+    #[tokio::test]
+    async fn a_purge_that_leaves_the_room_there_is_tried_again_later() {
+        let Some(e) = env().await else { return };
+        e.closing().await;
+        e.world().joined = json!(0);
+        e.world().kept = 1;
+        e.until("first purge", |w| w.purges() == 1).await;
+        e.step().await;
+        e.step().await;
+        assert_eq!(e.job_tries().await, 1);
+        assert_eq!(e.tick().await, 0, "not due before the backoff");
+        assert_eq!(e.world().purges(), 1);
+        e.until_erased().await;
+        assert_eq!(e.world().purges(), 2);
+        assert_eq!(e.job_tries().await, 1, "it counts once");
+    }
+
+    #[tokio::test]
+    async fn a_leave_that_failed_is_tried_again_and_backs_off() {
+        for end in ["failed", "cancelled"] {
+            let Some(e) = env().await else { return };
+            e.closing().await;
+            e.world().next_end = vec![end];
+            e.until("second leave", |w| w.leaves() == 2).await;
+            assert_eq!(e.job_tries().await, 1, "{end}");
+            assert_eq!(e.tick().await, 0, "not due before the backoff");
+            e.until_erased().await;
+            assert_eq!(e.world().kinds(), [false, false, true], "{end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guest_links_end_when_the_request_crashed_before_it_did() {
+        let Some(e) = env().await else { return };
+        let (id, guest) = invite_with_guest(&e.redis, &e.room, HOST).await;
+        e.asked().await;
+        e.step().await;
+        assert_eq!(e.job().await.state(), JobState::Closing);
+        assert_eq!(invite_state(&id).await, "revoked");
+        let due = e.redis.zscore_for_test(GUEST_DUE_KEY, &guest).await;
+        assert!(due.is_some_and(|d| d < 9e9), "moved to now: {due:?}");
+    }
+
+    #[tokio::test]
+    async fn at_most_eight_jobs_are_worked_on_at_once() {
+        let Some(mut e) = env().await else { return };
+        for n in 0..10 {
+            e.room = format!("!many{n}:{SERVER}");
+            e.closing().await;
+            e.due_now().await;
+        }
+        assert_eq!(e.tick().await, 8);
     }
 
     impl Env {

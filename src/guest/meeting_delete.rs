@@ -352,7 +352,7 @@ pub async fn list(State(state): State<GuestState>, headers: HeaderMap) -> Respon
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Over a real socket against a real Redis and a Synapse stand-in that counts every
     //! delete it is asked for.
     use super::*;
@@ -890,26 +890,27 @@ mod tests {
 
     /// One invite of `host` for the room with one live guest. Returns the invite id and
     /// the guest.
-    async fn invite_with_guest(e: &Env, host: &str) -> (String, String) {
+    pub(in crate::guest) async fn invite_with_guest(
+        redis: &RedisClient,
+        room: &str,
+        host: &str,
+    ) -> (String, String) {
         let (id, guest) = (nonce(), format!("guest{}", nonce()));
-        e.redis
-            .sadd_raw(&by_room_key(host, &e.room), &id)
-            .await
-            .unwrap();
+        redis.sadd_raw(&by_room_key(host, room), &id).await.unwrap();
         for (field, value) in [("host", host), ("state", "active")] {
-            e.redis
+            redis
                 .hset_raw_for_test(&invite_key(&id), field, value)
                 .await;
         }
         let record = guest_account_key(&guest);
         for (field, value) in [("state", "active"), ("deadline", "9999999999")] {
-            e.redis.hset_raw_for_test(&record, field, value).await;
+            redis.hset_raw_for_test(&record, field, value).await;
         }
-        e.redis.sadd_raw(&by_invite_key(&id), &guest).await.unwrap();
+        redis.sadd_raw(&by_invite_key(&id), &guest).await.unwrap();
         (id, guest)
     }
 
-    async fn invite_state(id: &str) -> String {
+    pub(in crate::guest) async fn invite_state(id: &str) -> String {
         let url = siwx_oidc::test_support::redis_db_url(8);
         let client = bb8_redis::redis::Client::open(url.as_str()).unwrap();
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
@@ -933,9 +934,9 @@ mod tests {
                 user
             })
             .collect();
-        let mut invites = vec![invite_with_guest(&e, &e.host).await];
+        let mut invites = vec![invite_with_guest(&e.redis, &e.room, &e.host).await];
         for user in &others {
-            invites.push(invite_with_guest(&e, user).await);
+            invites.push(invite_with_guest(&e.redis, &e.room, user).await);
         }
         assert_eq!(e.delete().await, state_of("closing"));
         for (id, guest) in invites {

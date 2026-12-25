@@ -7,6 +7,7 @@
 //! | `meeting:delete:by_caller/{username}` | SET of the sha of this person's jobs |
 //! | `meeting:delete:lease/{sha}` | the worker's owner token, with a `PX` lifetime |
 //! | `meeting:delete:rate/{username}`, `meeting:delete:rate-all` | new jobs in the running hour |
+//! | `meeting:delete:stuck/{job id}` | set for the hour after the worker warned about this job |
 //!
 //! States: `asked` to `closing` (with `leave_asked`, before the first call to Synapse) to
 //! `erased`, or `asked` to `refused`. An unfinished job has no time limit; a finished one
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context, Result};
 use bb8_redis::redis::{cmd, FromRedisValue};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use super::RedisClient;
 
@@ -403,8 +405,15 @@ async fn eval<T: FromRedisValue>(
         .map_err(|e| anyhow!("meeting delete job: {e}"))
 }
 
-fn jobs(hashes: Vec<HashMap<String, String>>) -> Result<Vec<Job>> {
-    hashes.into_iter().map(Job::from_hash).collect()
+/// An unreadable job is logged and left out, so that it holds up no other.
+fn jobs(hashes: Vec<HashMap<String, String>>) -> Vec<Job> {
+    let read = |h: HashMap<String, String>| {
+        let id = h.get("id").cloned().unwrap_or_default();
+        Job::from_hash(h)
+            .map_err(|e| warn!(job = %id, error = %e, "meeting delete: a job cannot be read"))
+            .ok()
+    };
+    hashes.into_iter().filter_map(read).collect()
 }
 
 /// Write a new job in `asked`, unless one stands that is not refused.
@@ -515,7 +524,7 @@ pub async fn note_purge(db: &RedisClient, room_id: &str, delete_id: &str) -> Res
 
 /// Lease up to `batch` due jobs for `owner`, for [`LEASE_MS`].
 pub async fn claim_due(db: &RedisClient, owner: &str, batch: usize) -> Result<Vec<Job>> {
-    jobs(
+    Ok(jobs(
         eval(
             db,
             CLAIM_DUE,
@@ -530,7 +539,7 @@ pub async fn claim_due(db: &RedisClient, owner: &str, batch: usize) -> Result<Ve
             ],
         )
         .await?,
-    )
+    ))
 }
 
 /// Give the lease back; the job stays due.
@@ -576,7 +585,7 @@ pub async fn by_caller(db: &RedisClient, username: &str) -> Result<Vec<Job>> {
             &[JOB_PREFIX, username],
         )
         .await?,
-    )?;
+    );
     found.sort_by_key(|j| std::cmp::Reverse(j.created_at));
     Ok(found)
 }
@@ -666,6 +675,24 @@ mod tests {
                 .filter(|j| j.room_id() == self.room)
                 .count()
         }
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_job_holds_up_no_other() {
+        let Some(mut e) = env().await else { return };
+        e.closing().await;
+        e.make_due().await;
+        raw::<()>(&e.db, &["HDEL", &job_key(&e.room), "created_at"]).await;
+        let good = format!("!good{}", e.room);
+        let broken = std::mem::replace(&mut e.room, good);
+        e.closing().await;
+        e.make_due().await;
+        assert_eq!(e.claim("one").await, 1);
+        let mine = by_caller(&e.db, &e.caller).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].room_id(), e.room);
+        let due: Option<i64> = raw(&e.db, &["ZSCORE", DUE_KEY, &sha(&broken)]).await;
+        assert!(due.is_some(), "kept for whoever repairs it");
     }
 
     #[tokio::test]
