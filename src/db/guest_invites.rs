@@ -17,7 +17,7 @@
 //! build the `guest:invite/{id}` keys they scan from `ARGV[1]`, which is fine on the
 //! single Redis this service runs against and would have to change for a cluster.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{anyhow, Result};
 use bb8_redis::redis::cmd;
@@ -27,6 +27,7 @@ use super::RedisClient;
 use crate::guest_invite::Kind;
 
 const INVITE_PREFIX: &str = "guest:invite/";
+const BY_ROOM_PREFIX: &str = "guest:by_room/";
 /// Slack added to an invite's TTL beyond its expiry and the session ceiling.
 const TTL_SLACK_SECS: u64 = 300;
 
@@ -37,10 +38,10 @@ pub fn by_host_key(host: &str) -> String {
     format!("guest:by_host/{host}")
 }
 pub fn by_room_key(host: &str, room_id: &str) -> String {
-    format!(
-        "guest:by_room/{host}/{}",
-        hex::encode(Sha256::digest(room_id))
-    )
+    format!("{BY_ROOM_PREFIX}{host}/{}", room_hash(room_id))
+}
+fn room_hash(room_id: &str) -> String {
+    hex::encode(Sha256::digest(room_id))
 }
 fn quota_hour_key(host: &str) -> String {
     format!("guest:quota/host_invites_hour/{host}/")
@@ -344,6 +345,43 @@ impl RedisClient {
             .await
             .map_err(|e| anyhow!("guest invites end meeting: {e}"))?;
         Ok(n.max(0) as u64)
+    }
+
+    /// Every host with a set of invites for `room_id`. A `SCAN` over the whole keyspace:
+    /// it is rare (before a meeting room is erased), it misses no host, and it does not
+    /// depend on the room's state, which Synapse drops once nobody local is joined.
+    pub async fn hosts_with_invites_for_room(&self, room_id: &str) -> Result<Vec<String>> {
+        let suffix = format!("/{}", room_hash(room_id));
+        let pattern = format!("{BY_ROOM_PREFIX}*{suffix}");
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("Redis pool: {e}"))?;
+        let mut hosts = BTreeSet::new();
+        let mut cursor = 0u64;
+        // A page may be empty; only the cursor 0 is the end.
+        loop {
+            let (next, keys): (u64, Vec<String>) = cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1000)
+                .query_async(&mut *conn)
+                .await
+                .map_err(|e| anyhow!("guest invites hosts of a meeting: {e}"))?;
+            // A localpart may hold a slash: the host ends at the last one.
+            hosts.extend(keys.iter().filter_map(|k| {
+                let host = k.strip_prefix(BY_ROOM_PREFIX)?.strip_suffix(&suffix)?;
+                Some(host.to_string())
+            }));
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        Ok(hosts.into_iter().collect())
     }
 
     /// Whether `localpart` holds a guest record that has not been promoted

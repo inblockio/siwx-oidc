@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use super::audit::{
     meeting_delete_accepted, meeting_delete_erased, meeting_delete_refused, meeting_delete_stuck,
 };
-use super::meeting_delete::{end_guest_links, judge_room, Failed};
+use super::meeting_delete::{end_all_guest_links, end_guest_links, judge_room, Failed};
 use super::meeting_judge::{ErasableRoom, Refusal};
 use crate::config::Config;
 use crate::synapse_client::{DeleteKind, DeleteStatus, SynapseClient};
@@ -225,12 +225,13 @@ impl DeleteWorker {
     }
 
     async fn refuse(&self, job: &Job, code: &'static str, creator: Option<&str>) -> Step {
-        if job::refuse(&self.redis, job.room_id(), job.id())
+        if !job::refuse(&self.redis, job.room_id(), job.id())
             .await
             .map_err(|_| "store")?
         {
-            meeting_delete_refused(code, job.caller(), Some(job.room_id()), creator);
+            return Ok(Next::Release);
         }
+        meeting_delete_refused(code, job.caller(), Some(job.room_id()), creator);
         Ok(Next::Over)
     }
 
@@ -325,6 +326,12 @@ impl DeleteWorker {
     }
 
     async fn purge(&self, room: &ErasableRoom) -> Step {
+        // A link may have been made since the links were ended: end them again, and
+        // erase nothing while that fails.
+        if let Err(e) = end_all_guest_links(&self.redis, room.room_id()).await {
+            warn!(error = %e, "meeting delete worker: ending the guest links failed");
+            return Err("guest_links");
+        }
         let id = self.start(room, DeleteKind::Purge).await?;
         job::note_purge(&self.redis, room.room_id(), &id)
             .await
@@ -384,6 +391,7 @@ mod tests {
     use super::*;
     use crate::synapse_client::SynapseClient;
     use serde_json::{json, Value};
+    use siwx_oidc::db::guest_invites::by_room_key;
     use siwx_oidc::db::guest_records::DUE_KEY as GUEST_DUE_KEY;
     use siwx_oidc::db::meeting_delete::NewJob;
     use siwx_oidc::test_support::LogCapture;
@@ -424,6 +432,11 @@ mod tests {
         unkickable: u64,
         /// How long every delete status read takes.
         hold: Duration,
+        /// Invites whose state is noted in `at_purge` when a purge is asked for.
+        watch: Vec<String>,
+        at_purge: Vec<String>,
+        /// The next state read finds the request ahead: it marks this job as asked.
+        request_marks: Option<(RedisClient, String)>,
     }
 
     impl World {
@@ -513,6 +526,19 @@ mod tests {
                 if path.ends_with("/delete_status") {
                     tokio::time::sleep(hold).await;
                 }
+                if path.ends_with("/state") {
+                    let marks = world.lock().unwrap().request_marks.take();
+                    if let Some((redis, id)) = marks {
+                        assert!(job::mark_asked(&redis, &room, &id).await.unwrap());
+                    }
+                }
+                if method == "DELETE" && String::from_utf8_lossy(&body).contains("\"purge\":true") {
+                    let watch = world.lock().unwrap().watch.clone();
+                    for id in watch {
+                        let state = invite_state(&id).await;
+                        world.lock().unwrap().at_purge.push(state);
+                    }
+                }
                 let mut w = world.lock().unwrap();
                 if !path.starts_with("/_synapse/admin/") {
                     return reply(200, json!({}));
@@ -567,7 +593,12 @@ mod tests {
                     return unknown();
                 }
                 if path.ends_with("/state") {
-                    return reply(200, json!({"state": events(&room, w.ended)}));
+                    // Synapse keeps no current state of a room that nobody local is in.
+                    let state = match w.joined.as_u64() {
+                        Some(0) => json!([]),
+                        _ => events(&room, w.ended),
+                    };
+                    return reply(200, json!({ "state": state }));
                 }
                 if path.ends_with("/members") {
                     let names: Vec<String> = (0..w.joined.as_u64().unwrap_or(0))
@@ -730,6 +761,58 @@ mod tests {
 
     fn gap(w: &World, from: usize, to: usize) -> Duration {
         w.deletes[to].1.duration_since(w.deletes[from].1)
+    }
+
+    #[tokio::test]
+    async fn a_guest_link_made_after_the_leave_ends_before_the_purge() {
+        let Some(e) = env().await else { return };
+        e.closing().await;
+        e.until("a leave", |w| w.leaves() == 1).await;
+        // Hosts that no state of the room will name; a localpart may hold a slash.
+        let mut late = Vec::new();
+        for host in ["latecomer", "late/comer"] {
+            late.push(invite_with_guest(&e.redis, &e.room, host).await);
+        }
+        e.world().watch = late.iter().map(|(id, _)| id.clone()).collect();
+        e.until("a purge", |w| w.purges() == 1).await;
+        assert_eq!(e.world().at_purge, ["revoked", "revoked"]);
+        for (_, guest) in &late {
+            let due = e.redis.zscore_for_test(GUEST_DUE_KEY, guest).await;
+            assert!(due.is_some_and(|d| d < 9e9), "moved to now: {due:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_links_that_cannot_be_ended_hold_back_the_purge() {
+        let Some(e) = env().await else { return };
+        e.closing().await;
+        let key = by_room_key("broken", &e.room);
+        e.redis.set_raw(&key, "not a set").await.unwrap();
+        let start = Instant::now();
+        while e.job().await.tries() == 0 && e.world().purges() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(6), "no step failed");
+            e.step().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(e.world().purges(), 0, "no purge while a link may live");
+        assert!(e.job().await.tries() > 0);
+        e.redis.del_raw(&key).await.unwrap();
+        e.until_erased().await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_finds_the_job_gone_on_gives_the_lease_back() {
+        let Some(e) = env().await else { return };
+        let j = e.asked().await;
+        {
+            let mut w = e.world();
+            w.ended = false;
+            w.request_marks = Some((e.redis.clone(), j.id().to_string()));
+        }
+        e.step().await;
+        assert_eq!(e.job().await.state(), JobState::Closing);
+        let claimed = job::claim_due(&e.redis, "another", 16).await.unwrap();
+        assert_eq!(claimed.len(), 1, "the lease is free at once");
     }
 
     #[tokio::test]

@@ -3,7 +3,8 @@
 //!
 //! The room is judged twice on live reads ([`super::meeting_judge`]): before the job is
 //! written, and again after the guest links are ended. Only then is `leave_asked` written
-//! and Synapse asked to make everybody leave. The erasing itself is the worker's.
+//! and Synapse asked to make everybody leave. The erasing itself is the worker's, which
+//! ends the guest links once more before every purge.
 
 use std::collections::BTreeSet;
 
@@ -16,7 +17,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use siwx_oidc::db::guest_invites::by_room_key;
-use siwx_oidc::db::meeting_delete::{self as job, Created, Job, JobState, NewJob};
+use siwx_oidc::db::meeting_delete::{self as job, Created, Job, JobState, NewJob, Slot};
 use siwx_oidc::db::{RedisClient, TokenMetadata};
 use tracing::warn;
 
@@ -129,22 +130,28 @@ pub(super) async fn end_guest_links(
         warn!(error = %e, "meeting delete: ending the guest links failed");
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     };
-    for host in members {
-        let ids = redis
-            .smembers_raw(&by_room_key(host, room_id))
-            .await
-            .map_err(failed)?;
+    end_links_of(redis, members, room_id).await.map_err(failed)
+}
+
+/// End the guest links of this room of every host that has any, as Redis knows them.
+/// For the time after the leave, when the room's state names nobody any more.
+pub(super) async fn end_all_guest_links(redis: &RedisClient, room_id: &str) -> anyhow::Result<()> {
+    let hosts = redis.hosts_with_invites_for_room(room_id).await?;
+    end_links_of(redis, hosts.iter().map(String::as_str), room_id).await
+}
+
+async fn end_links_of<'a>(
+    redis: &RedisClient,
+    hosts: impl IntoIterator<Item = &'a str>,
+    room_id: &str,
+) -> anyhow::Result<()> {
+    for host in hosts {
+        let ids = redis.smembers_raw(&by_room_key(host, room_id)).await?;
         if ids.is_empty() {
             continue;
         }
-        redis
-            .revoke_guest_invites_for_room(host, room_id)
-            .await
-            .map_err(failed)?;
-        redis
-            .move_guest_deadlines_to_now(&ids)
-            .await
-            .map_err(failed)?;
+        redis.revoke_guest_invites_for_room(host, room_id).await?;
+        redis.move_guest_deadlines_to_now(&ids).await?;
     }
     Ok(())
 }
@@ -185,15 +192,24 @@ impl Request<'_> {
         code: &'static str,
         creator: Option<&str>,
     ) -> Response {
-        // A job left in `asked` is judged again by the worker.
-        if let Err(e) = job::refuse(self.redis, &self.room_id, job.id()).await {
-            warn!(error = %e, "meeting delete: refusing the job failed");
+        match job::refuse(self.redis, &self.room_id, job.id()).await {
+            Ok(true) => {}
+            // The worker went on: say where the job is, nothing was refused.
+            Ok(false) => {
+                if let Ok(Some(stands)) = job::get(self.redis, &self.room_id).await {
+                    if stands.state() != JobState::Refused {
+                        return self.standing(&stands);
+                    }
+                }
+            }
+            // A job left in `asked` is judged again by the worker.
+            Err(e) => warn!(error = %e, "meeting delete: refusing the job failed"),
         }
         self.refused(status, code, creator)
     }
 
-    async fn give_back_slot(&self) {
-        if let Err(e) = job::return_slot(self.redis, self.caller).await {
+    async fn give_back_slot(&self, hour: u64) {
+        if let Err(e) = job::return_slot(self.redis, self.caller, hour).await {
             warn!(error = %e, "meeting delete: returning a counted slot failed");
         }
     }
@@ -204,19 +220,19 @@ impl Request<'_> {
             Ok(_) => {}
             Err(e) => return store_failed(e),
         }
-        match job::take_slot(self.redis, self.caller).await {
-            Ok(None) => {}
-            Ok(Some(wait)) => {
+        let hour = match job::take_slot(self.redis, self.caller).await {
+            Ok(Slot::Taken(hour)) => hour,
+            Ok(Slot::Wait(wait)) => {
                 let answer = self.refused(StatusCode::TOO_MANY_REQUESTS, "rate_limited", None);
                 return ([(header::RETRY_AFTER, wait.to_string())], answer).into_response();
             }
             Err(e) => return store_failed(e),
-        }
+        };
         // Until a job is written, nothing counts.
         let first = match self.judge_now().await {
             Ok(judged) => judged,
             Err(Failed { why, creator }) => {
-                self.give_back_slot().await;
+                self.give_back_slot(hour).await;
                 return self.refused(why.status(), why.code(), creator.as_deref());
             }
         };
@@ -230,11 +246,11 @@ impl Request<'_> {
         let job = match job::create(self.redis, &new).await {
             Ok(Created::New(job)) => job,
             Ok(Created::Standing(job)) => {
-                self.give_back_slot().await;
+                self.give_back_slot(hour).await;
                 return self.standing(&job);
             }
             Err(e) => {
-                self.give_back_slot().await;
+                self.give_back_slot(hour).await;
                 return store_failed(e);
             }
         };
@@ -378,6 +394,8 @@ pub(super) mod tests {
         Nothing,
         Reopened,
         JobReplaced,
+        /// The worker takes the job on, and the meeting is opened again.
+        WorkerAhead,
     }
 
     struct Mock {
@@ -513,12 +531,13 @@ pub(super) mod tests {
                 } else {
                     "details"
                 };
-                let (room, caller, replace) = {
+                let (room, caller, replace, ahead) = {
                     let mut m = mock.lock().unwrap();
-                    let mut replace = false;
+                    let (mut replace, mut ahead) = (false, false);
                     if read == "state" {
                         m.state_reads += 1;
-                        if m.state_reads == 2 && m.meanwhile == Meanwhile::Reopened {
+                        ahead = m.state_reads == 2 && m.meanwhile == Meanwhile::WorkerAhead;
+                        if ahead || m.state_reads == 2 && m.meanwhile == Meanwhile::Reopened {
                             for e in &mut m.state {
                                 if e["type"] == "io.inblock.meet" {
                                     e["content"] = json!({"ended": false});
@@ -527,8 +546,12 @@ pub(super) mod tests {
                         }
                         replace = m.state_reads == 2 && m.meanwhile == Meanwhile::JobReplaced;
                     }
-                    (m.room.clone(), m.caller.clone(), replace)
+                    (m.room.clone(), m.caller.clone(), replace, ahead)
                 };
+                if ahead {
+                    let j = job::get(&redis, &room).await.unwrap().unwrap();
+                    assert!(job::mark_asked(&redis, &room, j.id()).await.unwrap());
+                }
                 if replace {
                     let old = job::get(&redis, &room).await.unwrap().unwrap();
                     assert!(job::refuse(&redis, &room, old.id()).await.unwrap());
@@ -561,10 +584,18 @@ pub(super) mod tests {
         format!("http://{addr}")
     }
 
+    /// The keys of a counter of new jobs: of the last, this and the next hour.
+    fn hour_keys(prefix: &str) -> [String; 3] {
+        let now = chrono::Utc::now().timestamp() / 3600;
+        [now - 1, now, now + 1].map(|hour| format!("{prefix}{hour}"))
+    }
+
     async fn env_with(edit: impl Fn(&mut Config)) -> Option<Env> {
         let turn = crate::guest::TURN_ON_DB_8.lock().await;
         let redis = siwx_oidc::test_support::redis_db(8).await?;
-        redis.del_raw(job::RATE_ALL_KEY).await.unwrap();
+        for key in hour_keys(job::RATE_ALL_KEY) {
+            redis.del_raw(&key).await.unwrap();
+        }
         redis.del_raw(CONTROL_KEY).await.unwrap();
         let host = format!("host{}", nonce());
         let room = format!("!{}:{SERVER}", nonce());
@@ -658,15 +689,15 @@ pub(super) mod tests {
                 .map(|j| j.state())
         }
         async fn counted(&self) -> (u64, u64) {
-            let n = |v: Option<String>| v.map_or(0, |v| v.parse().unwrap());
-            (
-                n(self
-                    .redis
-                    .get_raw(&job::rate_key(&self.host))
-                    .await
-                    .unwrap()),
-                n(self.redis.get_raw(job::RATE_ALL_KEY).await.unwrap()),
-            )
+            let mut counts = [0u64; 2];
+            let prefixes = [job::rate_key(&self.host), job::RATE_ALL_KEY.into()];
+            for (count, prefix) in counts.iter_mut().zip(prefixes) {
+                for key in hour_keys(&prefix) {
+                    let v = self.redis.get_raw(&key).await.unwrap();
+                    *count += v.map_or(0, |v| v.parse::<u64>().unwrap());
+                }
+            }
+            (counts[0], counts[1])
         }
     }
 
@@ -793,11 +824,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn e_the_limits_count_new_jobs_and_say_when_to_come_back() {
         let Some(e) = env().await else { return };
-        for (key, at) in [
+        for (prefix, at) in [
             (job::rate_key(&e.host), "20"),
             (job::RATE_ALL_KEY.into(), "60"),
         ] {
-            e.redis.set_raw(&key, at).await.unwrap();
+            let keys = hour_keys(&prefix);
+            for key in &keys {
+                e.redis.set_raw(key, at).await.unwrap();
+            }
             let r = e.send(&e.token, e.body()).await;
             assert_eq!(r.status().as_u16(), 429);
             let wait: u64 = r.headers()["retry-after"]
@@ -807,7 +841,9 @@ pub(super) mod tests {
                 .unwrap();
             assert!((1..=3600).contains(&wait), "{wait}");
             assert_eq!(r.headers()["access-control-allow-origin"], "*");
-            e.redis.del_raw(&key).await.unwrap();
+            for key in &keys {
+                e.redis.del_raw(key).await.unwrap();
+            }
         }
         assert_eq!(
             (e.reads(), e.deletes().len(), e.job_state().await),
@@ -826,8 +862,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn e_limits_that_cannot_be_read_refuse() {
         let Some(e) = env().await else { return };
-        let key = job::rate_key(&e.host);
-        e.redis.sadd_raw(&key, "not a counter").await.unwrap();
+        for key in hour_keys(&job::rate_key(&e.host)) {
+            e.redis.sadd_raw(&key, "not a counter").await.unwrap();
+        }
         assert_eq!(e.delete().await, code(503, "unavailable"));
         assert_eq!(
             (e.reads(), e.deletes().len(), e.job_state().await),
@@ -985,6 +1022,23 @@ pub(super) mod tests {
             (e.deletes().len(), e.job_state().await),
             (0, Some(JobState::Refused))
         );
+    }
+
+    #[tokio::test]
+    async fn h_a_job_the_worker_took_on_is_not_told_as_refused() {
+        let Some(e) = env().await else { return };
+        let log = LogCapture::start();
+        e.mock.lock().unwrap().meanwhile = Meanwhile::WorkerAhead;
+        assert_eq!(e.delete().await, state_of("closing"));
+        assert_eq!(
+            (e.deletes().len(), e.job_state().await),
+            (0, Some(JobState::Closing))
+        );
+        let out = log.output();
+        let refusal = out
+            .lines()
+            .any(|l| l.contains(&e.room) && l.contains("refused"));
+        assert!(!refusal, "{out}");
     }
 
     #[tokio::test]

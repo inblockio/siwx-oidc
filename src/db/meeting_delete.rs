@@ -6,7 +6,7 @@
 //! | `meeting:delete:due` | ZSET `sha -> when the worker looks next`, unfinished jobs only |
 //! | `meeting:delete:by_caller/{username}` | SET of the sha of this person's jobs |
 //! | `meeting:delete:lease/{sha}` | the worker's owner token, with a `PX` lifetime |
-//! | `meeting:delete:rate/{username}`, `meeting:delete:rate-all` | new jobs in the running hour |
+//! | `meeting:delete:rate/{username}/{hour}`, `meeting:delete:rate-all/{hour}` | new jobs in one hour of Redis `TIME` |
 //! | `meeting:delete:stuck/{job id}` | set for the hour after the worker warned about this job |
 //!
 //! States: `asked` to `closing` (with `leave_asked`, before the first call to Synapse) to
@@ -324,63 +324,74 @@ return out
 /// New jobs an hour, per person and for the whole server.
 pub const NEW_PER_CALLER_HOUR: u64 = 20;
 pub const NEW_PER_SERVER_HOUR: u64 = 60;
-/// The server-wide counter of new jobs.
-pub const RATE_ALL_KEY: &str = "meeting:delete:rate-all";
+/// The server-wide counter of new jobs: the key of one hour is this and the hour.
+pub const RATE_ALL_KEY: &str = "meeting:delete:rate-all/";
 
+/// The person's counter, likewise without its hour.
 pub fn rate_key(username: &str) -> String {
-    format!("meeting:delete:rate/{username}")
+    format!("meeting:delete:rate/{username}/")
 }
 
-/// `KEYS`: the person's counter, the server's. `ARGV`: their limits, the window in
-/// seconds. Returns how long to wait, or 0 after counting one in both.
+/// `KEYS`: the person's counter, the server's, both without the hour. `ARGV`: their
+/// limits. One key per hour of Redis `TIME`, as the invite quota has it. Returns
+/// `{1, hour}` after counting one in both, or `{0, seconds}` to the next full hour.
 const TAKE_SLOT: &str = r#"
-local wait = 0
+local now = tonumber(redis.call('TIME')[1])
+local hour = math.floor(now / 3600)
 for i = 1, 2 do
-  if tonumber(redis.call('GET', KEYS[i]) or '0') >= tonumber(ARGV[i]) then
-    local ttl = redis.call('TTL', KEYS[i])
-    if ttl < 0 then
-      redis.call('EXPIRE', KEYS[i], ARGV[3])
-      ttl = tonumber(ARGV[3])
-    end
-    wait = math.max(wait, ttl, 1)
+  if tonumber(redis.call('GET', KEYS[i] .. hour) or '0') >= tonumber(ARGV[i]) then
+    return {0, math.max((hour + 1) * 3600 - now, 1)}
   end
 end
-if wait > 0 then return wait end
 for i = 1, 2 do
-  redis.call('INCR', KEYS[i])
-  if redis.call('TTL', KEYS[i]) < 0 then redis.call('EXPIRE', KEYS[i], ARGV[3]) end
+  local key = KEYS[i] .. hour
+  redis.call('INCR', key)
+  if redis.call('TTL', key) < 0 then redis.call('EXPIRE', key, 3600) end
 end
-return 0
+return {1, hour}
 "#;
 
-/// `KEYS`: the two counters.
+/// `KEYS`: as above. `ARGV`: the hour the slot was counted in.
 const RETURN_SLOT: &str = r#"
 for i = 1, 2 do
-  if tonumber(redis.call('GET', KEYS[i]) or '0') > 0 then redis.call('DECR', KEYS[i]) end
+  local key = KEYS[i] .. ARGV[1]
+  if tonumber(redis.call('GET', key) or '0') > 0 then redis.call('DECR', key) end
 end
 return 1
 "#;
 
-/// Count one new job of `username` before it is made. `Some(seconds)`: over a limit, to
-/// be asked again after them, and nothing was counted.
-pub async fn take_slot(db: &RedisClient, username: &str) -> Result<Option<u64>> {
-    let wait: u64 = eval(
+/// What [`take_slot`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Counted, in this hour.
+    Taken(u64),
+    /// Over a limit and nothing counted: to be asked again after so many seconds.
+    Wait(u64),
+}
+
+/// Count one new job of `username` before it is made.
+pub async fn take_slot(db: &RedisClient, username: &str) -> Result<Slot> {
+    let (taken, n): (u64, u64) = eval(
         db,
         TAKE_SLOT,
         &[&rate_key(username), RATE_ALL_KEY],
         &[
             &NEW_PER_CALLER_HOUR.to_string(),
             &NEW_PER_SERVER_HOUR.to_string(),
-            "3600",
         ],
     )
     .await?;
-    Ok((wait > 0).then_some(wait))
+    Ok(if taken == 1 {
+        Slot::Taken(n)
+    } else {
+        Slot::Wait(n)
+    })
 }
 
-/// Give the slot back: no new job came of it.
-pub async fn return_slot(db: &RedisClient, username: &str) -> Result<()> {
-    eval(db, RETURN_SLOT, &[&rate_key(username), RATE_ALL_KEY], &[]).await
+/// Give back the slot counted in `hour`: no new job came of it.
+pub async fn return_slot(db: &RedisClient, username: &str, hour: u64) -> Result<()> {
+    let keys = [&rate_key(username), RATE_ALL_KEY];
+    eval(db, RETURN_SLOT, &keys, &[&hour.to_string()]).await
 }
 
 /// Run one script.
@@ -693,6 +704,33 @@ mod tests {
         assert_eq!(mine[0].room_id(), e.room);
         let due: Option<i64> = raw(&e.db, &["ZSCORE", DUE_KEY, &sha(&broken)]).await;
         assert!(due.is_some(), "kept for whoever repairs it");
+    }
+
+    #[tokio::test]
+    async fn a_returned_slot_is_taken_from_its_own_hour_only() {
+        let Some(e) = env().await else { return };
+        let Slot::Taken(hour) = take_slot(&e.db, &e.caller).await.unwrap() else {
+            panic!("over a limit");
+        };
+        let prefixes = [rate_key(&e.caller), RATE_ALL_KEY.to_string()];
+        let of = |hour: u64| prefixes.clone().map(|p| format!("{p}{hour}"));
+        // The hour is over: its counters are gone, a neighbouring one has counted one.
+        for key in of(hour) {
+            assert_eq!(raw::<u64>(&e.db, &["DEL", &key]).await, 1, "{key}");
+        }
+        for key in of(hour + 1) {
+            raw::<()>(&e.db, &["SET", &key, "1"]).await;
+        }
+        return_slot(&e.db, &e.caller, hour).await.unwrap();
+        for key in of(hour + 1) {
+            let n: u64 = raw(&e.db, &["GET", &key]).await;
+            assert_eq!(n, 1, "the other hour's count: {key}");
+            raw::<()>(&e.db, &["DEL", &key]).await;
+        }
+        for key in of(hour) {
+            let n: u64 = raw(&e.db, &["EXISTS", &key]).await;
+            assert_eq!(n, 0, "no key comes into being: {key}");
+        }
     }
 
     #[tokio::test]

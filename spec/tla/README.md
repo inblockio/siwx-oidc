@@ -80,7 +80,8 @@ only while the job is still in the state that was judged, in one step. No proper
 guest invites, the 2 minutes before a worker judges an ASKED job (it may at once), backoff, more
 than one room, Redis losing data, a purge that ends complete with the room still there (the worker
 counts it as a failed step), and a request or worker still running when a finished record expires
-days later. `empty_since` is only cleared by a tick that sees somebody, so a visit between
+days later. Guest links are ended before the first call and
+again before every purge; the model leaves this out. `empty_since` is only cleared by a tick that sees somebody, so a visit between
 two ticks does not restart the 60 s. Somebody who comes back between a worker's read and its purge
 call is removed with everybody else; the design accepts that.
 
