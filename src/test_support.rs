@@ -77,7 +77,7 @@ pub async fn redis() -> Option<RedisClient> {
 /// share a database with the others (one that claims every due outbox entry
 /// in it, say). Each such test takes its own number; taken so far: 4 to 7 and
 /// 12 to 15 (guest route tests, `env(Some(n))`/`env_in(Some(n))` and the reaper),
-/// 2 and 8 (the orphan scan), 9 (the outbox), 10 (back-channel logout: the worker test
+/// 2 and 8 (the orphan scan; 8 also the delete request, in turns), 9 (the outbox), 10 (back-channel logout: the worker test
 /// and the socket-signer test, which take turns under a lock of their own, as each runs a
 /// worker that claims every due entry), 11 (static-client isolation), 3 (the server of
 /// `tests/secret_files_startup.rs`), 1 (`tests/audit_pr82_findings.rs`). Free: none (a

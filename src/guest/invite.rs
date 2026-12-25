@@ -27,7 +27,7 @@ use crate::config::Config;
 use crate::synapse_client::{matrix_user_id, SynapseClient};
 use siwx_oidc::db::guest_invites::{CreateOutcome, InviteView, NewBatch, NewInvite, QuotaLimits};
 use siwx_oidc::db::guest_records::GuestView;
-use siwx_oidc::db::RedisClient;
+use siwx_oidc::db::{RedisClient, TokenMetadata};
 use siwx_oidc::guest_admission::NonceKey;
 use siwx_oidc::guest_invite::{
     self as rules, is_host, join_link, new_invite_id, new_secret, secret_hash, valid_invite_id,
@@ -76,7 +76,7 @@ pub struct Host {
     pub did: String,
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
 }
 
@@ -90,17 +90,15 @@ async fn refused(state: &GuestState, class: &'static str) -> Response {
     forbidden(class)
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim())
-}
-
-/// The common checks of contract §2. Order: token, admin token, guest account,
-/// host list, kill switch. The guest-account read is the seam S3 fills with real
-/// records; today no record exists, so the answer is "not a guest".
+/// The first half of [`authorise_host`], shared with the delete request: a live access
+/// token that is not the minted admin token and not an unpromoted guest account. A refusal
+/// is audited under `route`.
 #[allow(clippy::result_large_err)]
-pub async fn authorise_host(state: &GuestState, headers: &HeaderMap) -> Result<Host, Response> {
+pub(super) async fn authorise_account(
+    state: &GuestState,
+    headers: &HeaderMap,
+    route: &'static str,
+) -> Result<TokenMetadata, Response> {
     let Some(token) = bearer(headers) else {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid_token"));
     };
@@ -112,17 +110,34 @@ pub async fn authorise_host(state: &GuestState, headers: &HeaderMap) -> Result<H
             return Err(unavailable());
         }
     };
-    if meta.did == ADMIN_SUBJECT {
-        return Err(refused(state, "admin_token").await);
-    }
-    match state.redis.is_unpromoted_guest(&meta.username).await {
-        Ok(false) => {}
-        Ok(true) => return Err(refused(state, "guest_token").await),
-        Err(e) => {
-            warn!(error = %e, "guest host auth: guest record read failed");
-            return Err(unavailable());
+    let class = if meta.did == ADMIN_SUBJECT {
+        "admin_token"
+    } else {
+        match state.redis.is_unpromoted_guest(&meta.username).await {
+            Ok(false) => return Ok(meta),
+            Ok(true) => "guest_token",
+            Err(e) => {
+                warn!(error = %e, "guest host auth: guest record read failed");
+                return Err(unavailable());
+            }
         }
-    }
+    };
+    super::audit::refused(&state.redis, route, class).await;
+    Err(forbidden(class))
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim())
+}
+
+/// The common checks of contract §2. Order: token, admin token, guest account,
+/// host list, kill switch. The guest-account read is the seam S3 fills with real
+/// records; today no record exists, so the answer is "not a guest".
+#[allow(clippy::result_large_err)]
+pub async fn authorise_host(state: &GuestState, headers: &HeaderMap) -> Result<Host, Response> {
+    let meta = authorise_account(state, headers, "invites").await?;
     if !is_host(&state.config.guest_hosts, &meta.username, &meta.did) {
         return Err(refused(state, "not_a_host").await);
     }
@@ -479,7 +494,7 @@ mod tests {
     //! so the whole path (Bearer, host checks, room audit, store) is under test.
     use super::*;
     use serde_json::json;
-    use siwx_oidc::db::{DBClient, TokenKind, TokenMetadata};
+    use siwx_oidc::db::{DBClient, TokenKind};
     use siwx_oidc::guest_room_audit::{CALL_EVENT_TYPES, CALL_MEMBER_TYPES};
     use std::collections::HashMap;
     use std::sync::Mutex;

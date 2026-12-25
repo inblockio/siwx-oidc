@@ -190,6 +190,7 @@ mod tests {
     /// scan inside the interval away.
     #[tokio::test]
     async fn st34_the_orphan_scan_reports_and_erases_nothing() {
+        let _turn = crate::guest::TURN_ON_DB_8.lock().await;
         let (seen, synapse, redis) = mock(8).await;
         redis
             .put_guest_for_test("withrecord", "did:key:zX", "active", 600, "h")

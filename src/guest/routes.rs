@@ -15,6 +15,7 @@ use axum::{
 use super::claim;
 use super::handoff;
 use super::invite::{self, GuestState};
+use super::meeting_delete;
 use super::redeem;
 use crate::config::Config;
 use crate::synapse_client::SynapseClient;
@@ -145,6 +146,10 @@ pub fn router_with(
         .route("/guest/invites", post(invite::create).get(invite::list))
         .route("/guest/invites/{invite_id}/end", post(invite::end_invite))
         .route("/guest/meetings/end", post(invite::end_meeting))
+        .route(
+            "/guest/meetings/delete",
+            post(meeting_delete::delete).get(meeting_delete::list),
+        )
         // The guest's own Bearer (S4b).
         .route("/guest/context", get(handoff::context))
         // The guest ends its own session (S5): the guest's Bearer, or the cookie with the

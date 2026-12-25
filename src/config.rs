@@ -524,6 +524,14 @@ pub struct Config {
     /// Env: `SIWXOIDC_GUEST_ENABLED`
     #[serde(default)]
     pub guest_enabled: bool,
+    /// Whether a host may delete a meeting room (`POST /guest/meetings/delete`). Off (the default): the request answers 503 `disabled`; the list of a host's own deletions stays readable. The route is part of the guest path, so it exists only with `guest_enabled`.
+    /// Env: `SIWXOIDC_MEETING_DELETE_ENABLED`
+    #[serde(default)]
+    pub meeting_delete_enabled: bool,
+    /// Optional date and time in RFC 3339 (quoted in a TOML file). A room made before it that has no meeting mark in its create event may still be deleted, under the narrower rule for old rooms. Unset or blank: no such room. Unreadable: the service does not start.
+    /// Env: `SIWXOIDC_MEETING_DELETE_OLD_ROOMS_BEFORE`
+    #[serde(default, deserialize_with = "blank_string_as_none")]
+    pub meeting_delete_old_rooms_before: Option<String>,
     /// The fixed Meet start URL a guest invitation leads to. Required when guest mode is on; https (http only for a `localhost` `base_url`). An empty string unsets it.
     /// Env: `SIWXOIDC_GUEST_CLIENT_URL`
     #[serde(default, deserialize_with = "empty_string_as_none")]
@@ -908,6 +916,19 @@ impl Config {
     }
 }
 
+impl Config {
+    /// `meeting_delete_old_rooms_before` in milliseconds since 1970, the unit of an event's
+    /// `origin_server_ts`.
+    pub fn meeting_delete_old_rooms_before_ms(&self) -> Result<Option<i64>, String> {
+        let Some(raw) = self.meeting_delete_old_rooms_before.as_deref() else {
+            return Ok(None);
+        };
+        chrono::DateTime::parse_from_rfc3339(raw.trim())
+            .map(|t| Some(t.timestamp_millis()))
+            .map_err(|e| format!("meeting_delete_old_rooms_before = {raw:?}: not RFC 3339: {e}"))
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -964,6 +985,8 @@ impl Default for Config {
             device_reaper_min_idle_secs: None,
             device_reaper_report_path: None,
             guest_enabled: false,
+            meeting_delete_enabled: false,
+            meeting_delete_old_rooms_before: None,
             guest_client_url: None,
             guest_client_id: None,
             guest_client_name: None,
@@ -1011,6 +1034,24 @@ mod tests {
 
     use super::*;
     use figment::Jail;
+
+    #[test]
+    fn the_old_rooms_date_is_rfc_3339_or_refused() {
+        let ms = |v: Option<&str>| {
+            Config {
+                meeting_delete_old_rooms_before: v.map(Into::into),
+                ..Config::default()
+            }
+            .meeting_delete_old_rooms_before_ms()
+        };
+        assert_eq!(ms(None), Ok(None));
+        assert_eq!(ms(Some("1970-01-01T00:00:01Z")), Ok(Some(1000)));
+        assert_eq!(ms(Some("1970-01-01T01:00:00+01:00")), Ok(Some(0)));
+        for bad in ["2026-12-01", "yesterday", "1764547200"] {
+            assert!(ms(Some(bad)).is_err(), "{bad}");
+        }
+        assert!(!Config::default().meeting_delete_enabled);
+    }
 
     /// Removes every `SIWXOIDC_*` / `SIWEOIDC_*` variable the ambient
     /// environment carries (a shell that sourced `e2e/env.sh` has a dozen),

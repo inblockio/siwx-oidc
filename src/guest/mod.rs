@@ -13,11 +13,19 @@ pub mod claim;
 pub mod handoff;
 pub mod invite;
 pub mod layers;
+pub mod meeting_delete;
+pub mod meeting_delete_worker;
+pub mod meeting_judge;
 pub mod orphan;
 pub mod reaper;
 pub mod redeem;
 pub mod routes;
 pub mod teardown;
+
+/// Redis database 8 in the tests: one test of the orphan scan flushes it, those of the
+/// delete request fill it. They take turns.
+#[cfg(test)]
+pub(crate) static TURN_ON_DB_8: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The values `guest_client_topology` may take.
 pub const TOPOLOGIES: [&str; 2] = ["same-site", "cross-site"];

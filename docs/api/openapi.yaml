@@ -1689,6 +1689,50 @@ paths:
         "403": { description: "`not_a_host`, `host_banned`, `admin_token`, `guest_token` or `disabled`." }
         "503": { description: "`unavailable`: the store failed or the guests' deadlines could not be moved to now (fail-closed, never a 200 while a guest stays live); repeat the call." }
 
+  /guest/meetings/delete:
+    post:
+      tags: [Guest]
+      operationId: guestDeleteMeeting
+      summary: Erase an ended meeting room for everybody
+      description: |
+        Only the creator of the room, joined and with an explicit power of 100, may ask, and only for an
+        ended meeting. The room is judged twice on live reads before Synapse is asked for anything. After
+        the 202 everybody is made to leave, and the room is erased about a minute later; that goes on
+        without the caller, also after a restart. It cannot be undone. The same request again starts nothing.
+        Off by default (`meeting_delete_enabled`). `guest_hosts`, the kill switch and the banned hosts do not apply.
+      security: [{ bearerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [room_id, confirm_irreversible]
+              additionalProperties: false
+              properties:
+                room_id: { type: string }
+                confirm_irreversible: { type: boolean, const: true }
+      responses:
+        "202": { description: "`{state}`: `closing` for a deletion that began; `asked`, `closing`, `erased` or `refused` for one that stands already." }
+        "400": { description: "`bad_request` or `bad_room_id`." }
+        "401": { description: "`invalid_token`." }
+        "403": { description: "`admin_token`, `guest_token`, `scope` (the token lacks the Matrix client scope) or `not_host`." }
+        "404": { description: "`not_found`: no such room, the caller is not in it, or somebody else deletes it. The three look alike." }
+        "409": { description: "`room_version`, `not_a_meeting`, `meeting_open`, `remote_members`, `room_federates`, `room_type`, `room_upgraded`, `room_join_rule`, `room_alias`, `room_public` or `too_many_members`. The room was not touched; its guest links may be ended." }
+        "429": { description: "`rate_limited`, with `Retry-After`: 20 new deletions an hour per person, 60 for the server." }
+        "503": { description: "`disabled`, `guest_unavailable`, or `unavailable`: something could not be read or stored. Mostly nothing was deleted, but the deletion may also have been accepted and go on by itself; the GET shows it. Repeating the call is harmless." }
+    get:
+      tags: [Guest]
+      operationId: guestListDeletions
+      summary: The caller's own deletions
+      description: The unfinished ones and those finished in the last 7 days. Answers also while `meeting_delete_enabled` is off.
+      security: [{ bearerToken: [] }]
+      responses:
+        "200": { description: "`{jobs: [{room_id, state, since}]}`, newest first; `since` is the last change of `state` in Unix seconds." }
+        "401": { description: "`invalid_token`." }
+        "403": { description: "`admin_token`, `guest_token` or `scope`." }
+        "503": { description: "`guest_unavailable` or `unavailable`." }
+
   /health:
     get:
       tags: [Operations]

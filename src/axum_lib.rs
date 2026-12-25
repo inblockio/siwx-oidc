@@ -1904,6 +1904,9 @@ pub async fn main() {
 
     // Guest mode (S1): a misconfigured guest path exits non-zero here, before anything binds.
     crate::guest::validate_guest_config(&config).unwrap_or_else(|e| panic!("FATAL: {e}"));
+    config
+        .meeting_delete_old_rooms_before_ms()
+        .unwrap_or_else(|e| panic!("FATAL: {e}"));
 
     // SS4: flag 1 requires flag 2; a refused combination exits here, before anything binds.
     config
@@ -2161,6 +2164,7 @@ pub async fn main() {
     // still erased after an operator turns them off). Stopped with the server.
     let (reaper_stop, reaper_stopped) = tokio::sync::watch::channel(false);
     let reaper_stopped_orphan = reaper_stopped.clone();
+    let delete_stopped = reaper_stopped.clone();
     let reaper_task = match (
         state.synapse_client.clone(),
         state.config.matrix_server_name.clone(),
@@ -2178,6 +2182,22 @@ pub async fn main() {
         }
         _ => {
             info!("guest reaper not started: synapse_endpoint, mas_shared_secret or matrix_server_name is not set");
+            None
+        }
+    };
+
+    // The delete worker: whether or not deletions are enabled, an accepted one is finished.
+    let delete_task = match crate::guest::meeting_delete_worker::DeleteWorker::from_config(
+        &state.config,
+        state.redis_client.clone(),
+        state.synapse_client.clone(),
+    ) {
+        Some(worker) => {
+            let grace = worker.policy.shutdown_grace;
+            Some((tokio::spawn(worker.run(delete_stopped)), grace))
+        }
+        None => {
+            info!("meeting delete worker not started: synapse_endpoint, mas_shared_secret or matrix_server_name is not set");
             None
         }
     };
@@ -2366,15 +2386,20 @@ pub async fn main() {
         })
         .await
         .unwrap();
-    if let Some((task, grace)) = reaper_task {
-        let _ = tokio::time::timeout(grace + Duration::from_secs(1), task).await;
-    }
-    if let Some(task) = orphan_task {
-        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-    }
-    if let Some(task) = device_reaper_task {
-        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-    }
+    // Side by side: together they take as long as the slowest, not the sum. Docker kills
+    // the container ten seconds after the signal.
+    let ends = |task: Option<(tokio::task::JoinHandle<()>, Duration)>| async move {
+        if let Some((task, grace)) = task {
+            let _ = tokio::time::timeout(grace + Duration::from_secs(1), task).await;
+        }
+    };
+    let at_once = |task| (task, Duration::ZERO);
+    tokio::join!(
+        ends(reaper_task),
+        ends(delete_task),
+        ends(orphan_task.map(at_once)),
+        ends(device_reaper_task.map(at_once)),
+    );
 }
 
 /// Request logging: one `info!` line per request (method and path) and one per
