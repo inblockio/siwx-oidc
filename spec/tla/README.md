@@ -67,6 +67,7 @@ It runs with one request, because two are too many states for the CI budget.
 | Config | What is taken away | Fails |
 |---|---|---|
 | `Legacy_DeletePurgeOccupied.cfg` | worker rule 3 (somebody is in: leave) | `NoPurgeWhileIn` |
+| `Legacy_DeletePurgeEarly.cfg` | worker rule 4 (empty for less than 60 s: wait) | `NoPurgeWhileIn` |
 | `Legacy_DeleteJobOverwritten.cfg` | the job is written only if absent | `OneLiveJob` |
 | `Legacy_DeleteRefusedAfterAsked.cfg` | nobody judges after `leave_asked` | `RefusedNeverCalled` |
 | `Legacy_DeleteJobExpires.cfg` | the time limit removes finished jobs only | `PromiseKept` |
@@ -82,7 +83,7 @@ expires days later. `empty_since` is only cleared by a tick that sees somebody, 
 two ticks does not restart the 60 s. Somebody who comes back between a worker's read and its purge
 call is removed with everybody else; the design accepts that.
 
-Run: `scripts/check-tla-ledger.py` runs all six after the login models, with a budget of their
+Run: `scripts/check-tla-ledger.py` runs all seven after the login models, with a budget of their
 own. They are not part of the state ledger. One config by hand:
 
 ```bash

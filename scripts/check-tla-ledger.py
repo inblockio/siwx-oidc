@@ -123,6 +123,7 @@ DELETE_MODELS: List[Tuple[str, str, Optional[str], str]] = [
     ("MeetingDelete.tla", "MC_MeetingDelete.cfg", None, "safety"),
     ("MeetingDelete.tla", "MC_MeetingDeleteLive.cfg", None, "liveness"),
     ("MeetingDelete.tla", "Legacy_DeletePurgeOccupied.cfg", "NoPurgeWhileIn", "no rule 3"),
+    ("MeetingDelete.tla", "Legacy_DeletePurgeEarly.cfg", "NoPurgeWhileIn", "no rule 4"),
     ("MeetingDelete.tla", "Legacy_DeleteJobOverwritten.cfg", "OneLiveJob", "job written over another"),
     ("MeetingDelete.tla", "Legacy_DeleteRefusedAfterAsked.cfg", "RefusedNeverCalled", "refused after leave_asked"),
     ("MeetingDelete.tla", "Legacy_DeleteJobExpires.cfg", "PromiseKept", "unfinished job expires"),

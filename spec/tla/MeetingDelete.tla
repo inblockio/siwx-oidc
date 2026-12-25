@@ -7,6 +7,7 @@ CONSTANTS
     MaxFail,          \* outages, failed tasks and lost answers, together
     MaxCrash,         \* crashes of the service
     Rule3,            \* TRUE: somebody is in, so leave and do not purge
+    Rule4,            \* TRUE: empty for less than 60 seconds, so wait
     OnlyIfAbsent,     \* TRUE: a job is written only over none or REFUSED
     RefuseAfterAsked, \* FALSE: nobody judges once leave_asked is written
     DropUnfinished,   \* FALSE: the time limit only removes finished jobs
@@ -119,7 +120,8 @@ Decide ==   \* the five rules, in order
     ELSE IF ~exists THEN
         IF job.ourPurge = "complete" THEN "erase" ELSE "again"      \* 2
     ELSE IF Rule3 /\ joined # {} THEN "leave"                       \* 3
-    ELSE IF joined = {} /\ Empty = "short" THEN "wait"              \* 4
+    ELSE IF joined = {} /\ Empty = "short" THEN
+        IF Rule4 THEN "wait" ELSE "purgeEarly"                      \* 4
     ELSE IF joined = {} THEN "purge" ELSE "purgeOccupied"           \* 5
 
 WRead(x) ==
@@ -147,8 +149,8 @@ WAct(x) ==
           /\ UNCHANGED <<syn, promised, called, badCall, badPurge, sawDone>>
        \/ /\ w[x] = "leave" /\ Call("leave")
           /\ UNCHANGED <<promised, badPurge, sawDone, live>>
-       \/ /\ w[x] \in {"again", "purge", "purgeOccupied"} /\ Call("purge")
-          /\ badPurge' = (badPurge \/ w[x] = "purgeOccupied")
+       \/ /\ w[x] \in {"again", "purge", "purgeOccupied", "purgeEarly"} /\ Call("purge")
+          /\ badPurge' = (badPurge \/ w[x] \in {"purgeOccupied", "purgeEarly"})
           /\ UNCHANGED <<promised, sawDone, live>>
        \/ /\ w[x] = "erase"
           /\ IF job.st = "CLOSING"
@@ -256,7 +258,7 @@ TypeOK ==
     /\ job.ourPurge \in {"no", "pending", "complete"}
 
 NoUnjudgedCall     == ~badCall                                        \* 1
-NoPurgeWhileIn     == ~badPurge                                       \* 2
+NoPurgeWhileIn     == ~badPurge     \* 2: nor within the 60 seconds after
 RefusedNeverCalled == job.st = "REFUSED" => ~called                   \* 3
 OneLiveJob         == live <= 1                                       \* 4
 ErasedIsErased     == job.st = "ERASED" => ~exists /\ sawDone         \* 5
