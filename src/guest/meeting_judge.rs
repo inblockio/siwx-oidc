@@ -145,7 +145,7 @@ pub fn judge(
     caller: &str,
     old_rooms_before_ms: Option<i64>,
 ) -> Result<ErasableRoom, Refusal> {
-    let state = State::parse(facts.state)?;
+    let state = State::parse(facts.state, facts.room_id)?;
 
     // B1: a member who is joined now. Anyone else learns nothing about the room.
     let member = state.one("m.room.member", caller)?;
@@ -206,7 +206,7 @@ pub fn judge(
     if content.get("type").is_some() {
         return Err(Refusal::RoomType);
     }
-    if content.get("predecessor").is_some() {
+    if content.get("predecessor").is_some() || state.one("m.room.tombstone", "")?.is_some() {
         return Err(Refusal::Upgraded);
     }
     let join_rule = state
@@ -256,16 +256,18 @@ pub fn judge(
     })
 }
 
-/// The state array, every entry of which has a string `type` and `state_key`.
+/// The state array of the room that was asked about: every entry names it and has a
+/// string `type` and `state_key`.
 struct State<'a>(&'a [Value]);
 
 impl<'a> State<'a> {
-    fn parse(state: &'a Value) -> Result<Self, Refusal> {
+    fn parse(state: &'a Value, room_id: &str) -> Result<Self, Refusal> {
         let events = state.as_array().ok_or(Refusal::Unavailable)?;
-        if events
-            .iter()
-            .any(|e| !e["type"].is_string() || !e["state_key"].is_string())
-        {
+        if events.iter().any(|e| {
+            !e["type"].is_string()
+                || !e["state_key"].is_string()
+                || e["room_id"].as_str() != Some(room_id)
+        }) {
             return Err(Refusal::Unavailable);
         }
         Ok(Self(events))
@@ -748,6 +750,17 @@ mod tests {
                     Err("room_upgraded"),
                 ),
                 (
+                    "replaced by a newer room",
+                    |r| {
+                        r.add(ev(
+                            "m.room.tombstone",
+                            "",
+                            json!({"replacement_room": "!x:example.org"}),
+                        ))
+                    },
+                    Err("room_upgraded"),
+                ),
+                (
                     "restricted",
                     |r| r.content("m.room.join_rules")["join_rule"] = json!("restricted"),
                     Err("room_join_rule"),
@@ -887,12 +900,27 @@ mod tests {
                 ("event not an object", |r| r.add(json!(1)), un),
                 (
                     "event without type",
-                    |r| r.add(json!({"state_key": ""})),
+                    |r| r.add(json!({"state_key": "", "room_id": ROOM})),
                     un,
                 ),
                 (
                     "event without state key",
-                    |r| r.add(json!({"type": "m.room.member"})),
+                    |r| r.add(json!({"type": "m.room.member", "room_id": ROOM})),
+                    un,
+                ),
+                (
+                    "state of another room",
+                    |r| r.event(MEETING, "")["room_id"] = json!("!x:example.org"),
+                    un,
+                ),
+                (
+                    "event that names no room",
+                    |r| {
+                        r.event(MEETING, "")
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("room_id");
+                    },
                     un,
                 ),
                 ("no create", |r| r.drop_event("m.room.create"), un),
