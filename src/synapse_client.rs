@@ -450,7 +450,6 @@ pub struct SynapseClient {
 }
 
 /// What a room delete does (`DELETE /_synapse/admin/v2/rooms/{id}`).
-#[allow(dead_code)] // The delete handler and worker are the first users.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteKind {
     /// Everybody local is made to leave; the room stays stored.
@@ -460,8 +459,7 @@ pub enum DeleteKind {
 }
 
 /// Where one of Synapse's delete tasks stands.
-#[allow(dead_code)] // The worker is the first user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteStatus {
     Scheduled,
     Active,
@@ -473,7 +471,6 @@ pub enum DeleteStatus {
 }
 
 /// One entry of `GET /_synapse/admin/v2/rooms/{id}/delete_status`.
-#[allow(dead_code)] // The worker is the first user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteTask {
     pub delete_id: String,
@@ -2078,7 +2075,6 @@ impl SynapseClient {
     /// What Synapse says about one room (`GET /_synapse/admin/v1/rooms/{id}`), or `None`
     /// for Synapse's own 404. Any other 404 (a proxy, a wrong path) says nothing about
     /// the room and is an error. Logs as [`room_state`](Self::room_state) does.
-    #[allow(dead_code)] // The delete handler and worker are the first users.
     pub async fn room_details(&self, room_id: &str) -> Result<Option<serde_json::Value>> {
         let url = format!(
             "{}/_synapse/admin/v1/rooms/{}",
@@ -2116,7 +2112,6 @@ impl SynapseClient {
     /// request only where the token was refused (401, 403, and the 500 of an unknown
     /// administrator), all before Synapse starts a task. A timeout, another 500, a 502
     /// or a 429 is one request and an error.
-    #[allow(dead_code)] // The delete handler and worker are the first users.
     pub async fn start_room_delete(&self, room: &ErasableRoom, kind: DeleteKind) -> Result<String> {
         let url = format!(
             "{}/_synapse/admin/v2/rooms/{}",
@@ -2153,7 +2148,6 @@ impl SynapseClient {
     /// The delete tasks Synapse still knows for a room
     /// (`GET /_synapse/admin/v2/rooms/{id}/delete_status`). Synapse's own 404 means there
     /// is none; any other 404 is an error.
-    #[allow(dead_code)] // The worker is the first user.
     pub async fn room_delete_tasks(&self, room_id: &str) -> Result<Vec<DeleteTask>> {
         let url = format!(
             "{}/_synapse/admin/v2/rooms/{}/delete_status",
@@ -5188,13 +5182,7 @@ mod tests {
         let tasks = client.room_delete_tasks(DOOMED).await.unwrap();
         let got: Vec<_> = tasks
             .iter()
-            .map(|t| {
-                (
-                    t.delete_id.as_str(),
-                    t.status.clone(),
-                    t.failed_to_kick_users,
-                )
-            })
+            .map(|t| (t.delete_id.as_str(), t.status, t.failed_to_kick_users))
             .collect();
         use DeleteStatus::*;
         assert_eq!(

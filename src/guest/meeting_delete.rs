@@ -58,15 +58,95 @@ struct Request<'a> {
 }
 
 /// A room that passed, with what was read about it.
-struct Judged {
-    room: ErasableRoom,
-    state: Value,
+pub(super) struct Judged {
+    pub(super) room: ErasableRoom,
+    pub(super) state: Value,
 }
 
 /// Why it did not pass, and who made the room if that was read.
-struct Failed {
-    why: Refusal,
-    creator: Option<String>,
+pub(super) struct Failed {
+    pub(super) why: Refusal,
+    pub(super) creator: Option<String>,
+}
+
+/// Judge the room for `mxid` on reads made now. The request and the worker share it.
+pub(super) async fn judge_room(
+    synapse: &SynapseClient,
+    server_name: &str,
+    room_id: &str,
+    mxid: &str,
+    old_rooms_before_ms: Option<i64>,
+) -> Result<Judged, Failed> {
+    let failed = |why| Failed { why, creator: None };
+    // The errors are not logged: a transport error can carry the URL, which names the room.
+    let state = match synapse.room_state(room_id).await {
+        Ok(Some(events)) => Value::Array(events),
+        Ok(None) => return Err(failed(Refusal::NotFound)),
+        Err(_) => return Err(failed(Refusal::Unavailable)),
+    };
+    let creator = state.as_array().and_then(|events| {
+        let create = events.iter().find(|e| e["type"] == "m.room.create")?;
+        create["sender"].as_str().map(str::to_string)
+    });
+    let details = match synapse.room_details(room_id).await {
+        Ok(Some(details)) => details,
+        Ok(None) => return Err(failed(Refusal::NotFound)),
+        Err(_) => return Err(failed(Refusal::Unavailable)),
+    };
+    let facts = RoomFacts {
+        room_id,
+        server_name,
+        state: &state,
+        details: &details,
+    };
+    match judge(&facts, mxid, old_rooms_before_ms) {
+        Ok(room) => Ok(Judged { room, state }),
+        Err(why) => Err(Failed { why, creator }),
+    }
+}
+
+/// End the guest links of this room of every local member and former member, and move
+/// their guests' deadline to now.
+pub(super) async fn end_guest_links(
+    redis: &RedisClient,
+    server_name: &str,
+    room_id: &str,
+    state: &Value,
+) -> Result<(), (StatusCode, &'static str)> {
+    let members: BTreeSet<&str> = state
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["type"] == "m.room.member")
+        .filter_map(|e| e["state_key"].as_str()?.strip_prefix('@')?.split_once(':'))
+        .filter(|(_, server)| *server == server_name)
+        .map(|(localpart, _)| localpart)
+        .collect();
+    if members.len() > MAX_MEMBERS {
+        return Err((StatusCode::CONFLICT, "too_many_members"));
+    }
+    let failed = |e: anyhow::Error| {
+        warn!(error = %e, "meeting delete: ending the guest links failed");
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    for host in members {
+        let ids = redis
+            .smembers_raw(&by_room_key(host, room_id))
+            .await
+            .map_err(failed)?;
+        if ids.is_empty() {
+            continue;
+        }
+        redis
+            .revoke_guest_invites_for_room(host, room_id)
+            .await
+            .map_err(failed)?;
+        redis
+            .move_guest_deadlines_to_now(&ids)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(())
 }
 
 impl Request<'_> {
@@ -77,72 +157,14 @@ impl Request<'_> {
 
     /// Judge the room on reads made now.
     async fn judge_now(&self) -> Result<Judged, Failed> {
-        let failed = |why| Failed { why, creator: None };
-        // The errors are not logged: a transport error can carry the URL, which names the room.
-        let state = match self.synapse.room_state(&self.room_id).await {
-            Ok(Some(events)) => Value::Array(events),
-            Ok(None) => return Err(failed(Refusal::NotFound)),
-            Err(_) => return Err(failed(Refusal::Unavailable)),
-        };
-        let creator = state.as_array().and_then(|events| {
-            let create = events.iter().find(|e| e["type"] == "m.room.create")?;
-            create["sender"].as_str().map(str::to_string)
-        });
-        let details = match self.synapse.room_details(&self.room_id).await {
-            Ok(Some(details)) => details,
-            Ok(None) => return Err(failed(Refusal::NotFound)),
-            Err(_) => return Err(failed(Refusal::Unavailable)),
-        };
-        let facts = RoomFacts {
-            room_id: &self.room_id,
-            server_name: self.server_name,
-            state: &state,
-            details: &details,
-        };
-        match judge(&facts, &self.mxid, self.old_rooms_before_ms) {
-            Ok(room) => Ok(Judged { room, state }),
-            Err(why) => Err(Failed { why, creator }),
-        }
-    }
-
-    /// End the guest links of this room of every local member and former member, and move
-    /// their guests' deadline to now.
-    async fn end_guest_links(&self, state: &Value) -> Result<(), (StatusCode, &'static str)> {
-        let members: BTreeSet<&str> = state
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|e| e["type"] == "m.room.member")
-            .filter_map(|e| e["state_key"].as_str()?.strip_prefix('@')?.split_once(':'))
-            .filter(|(_, server)| *server == self.server_name)
-            .map(|(localpart, _)| localpart)
-            .collect();
-        if members.len() > MAX_MEMBERS {
-            return Err((StatusCode::CONFLICT, "too_many_members"));
-        }
-        let failed = |e: anyhow::Error| {
-            warn!(error = %e, "meeting delete: ending the guest links failed");
-            (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-        };
-        for host in members {
-            let ids = self
-                .redis
-                .smembers_raw(&by_room_key(host, &self.room_id))
-                .await
-                .map_err(failed)?;
-            if ids.is_empty() {
-                continue;
-            }
-            self.redis
-                .revoke_guest_invites_for_room(host, &self.room_id)
-                .await
-                .map_err(failed)?;
-            self.redis
-                .move_guest_deadlines_to_now(&ids)
-                .await
-                .map_err(failed)?;
-        }
-        Ok(())
+        judge_room(
+            self.synapse,
+            self.server_name,
+            &self.room_id,
+            &self.mxid,
+            self.old_rooms_before_ms,
+        )
+        .await
     }
 
     /// The answer about a job that stands: its state to whoever asked for it, and to
@@ -216,7 +238,8 @@ impl Request<'_> {
                 return store_failed(e);
             }
         };
-        if let Err((status, code)) = self.end_guest_links(&first.state).await {
+        let ended = end_guest_links(self.redis, self.server_name, &self.room_id, &first.state);
+        if let Err((status, code)) = ended.await {
             return self.refuse_job(&job, status, code, Some(creator)).await;
         }
         let second = match self.judge_now().await {

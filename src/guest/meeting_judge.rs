@@ -140,7 +140,6 @@ impl ErasableRoom {
     }
 
     /// The room of a job that may no longer be refused; `None` before that.
-    #[allow(dead_code)] // The worker is the first user.
     pub fn from_job(job: &Job) -> Option<Self> {
         job.leave_asked().then(|| Self {
             room_id: job.room_id().to_string(),

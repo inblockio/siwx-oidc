@@ -15,14 +15,14 @@
 //! | `guest_reap` | the reaper, per teardown | `reason`, `outcome`, `attempts` |
 //! | `guest_control_changed` | the reaper, when `guest:control` or `guest:banned_hosts` differ from the last tick | `disabled`, `reap_before`, `banned_hosts` |
 //! | `guest_orphan` | the orphan scan | `localpart` |
-//! | `meeting_delete` | `POST /guest/meetings/delete`, once the caller is known | `step` (`accepted`, `refused`), `code` (refused only), `caller`, `room`, `creator` (both once known) |
+//! | `meeting_delete` | `POST /guest/meetings/delete`, once the caller is known, and the delete worker | `step` (`accepted`, `refused`, `erased`, `stuck`), `code` (refused only), `caller`, `room`, `creator` (both once known), `secs` (erased, stuck), `failed_to_kick_users` (stuck) |
 //! | `guest_claimed` | `POST /guest/claim/finish`, at the commit | `localpart`, `invite_id`, `credential` (fingerprint) |
 //!
 //! Alerts: `reaping_stuck`,
 //! `live_guests_high`, `daily_mints_high`, `refusal_burst`.
 
 use siwx_oidc::db::RedisClient;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub fn invite_created(count: usize) {
     info!(target: "guest_audit", event = "guest_invite_created", count);
@@ -57,6 +57,23 @@ pub fn meeting_delete_accepted(caller: &str, room: &str, creator: &str) {
 
 pub fn meeting_delete_refused(code: &str, caller: &str, room: Option<&str>, creator: Option<&str>) {
     info!(target: "guest_audit", event = "meeting_delete", step = "refused", code, caller, room, creator);
+}
+
+/// The room is gone. `secs` since the request.
+pub fn meeting_delete_erased(caller: &str, room: &str, creator: &str, secs: i64) {
+    info!(target: "guest_audit", event = "meeting_delete", step = "erased", caller, room, creator, secs);
+}
+
+/// A closed meeting that is still not erased after a while.
+pub fn meeting_delete_stuck(
+    caller: &str,
+    room: &str,
+    creator: &str,
+    secs: i64,
+    failed_to_kick_users: usize,
+) {
+    warn!(target: "guest_audit", event = "meeting_delete", step = "stuck", caller, room, creator,
+        secs, failed_to_kick_users);
 }
 
 pub fn reap(reason: &'static str, outcome: &'static str, attempts: u64) {

@@ -14,6 +14,7 @@ pub mod handoff;
 pub mod invite;
 pub mod layers;
 pub mod meeting_delete;
+pub mod meeting_delete_worker;
 pub mod meeting_judge;
 pub mod orphan;
 pub mod reaper;
