@@ -1466,7 +1466,7 @@ doc; read it before changing the code the rule covers.
 ## Logging conventions
 
 The subscriber is set up in `axum_lib::main` with `EnvFilter`; the default filter is
-`siwx_oidc=info,tower_http=info,warn`, overridden by `RUST_LOG`. `…_LOG_FORMAT=json` gives
+`siwx_oidc=info,tower_http=info,guest_audit=info,warn`, overridden by `RUST_LOG`. `…_LOG_FORMAT=json` gives
 structured output.
 
 | Level | Use for |

@@ -816,7 +816,7 @@ text.
 ## Logging
 
 Logs go to stdout through `tracing`. `RUST_LOG` sets the filter (default
-`siwx_oidc=info,tower_http=info,warn`; for example `RUST_LOG=siwx_oidc=debug,tower_http=debug`).
+`siwx_oidc=info,tower_http=info,guest_audit=info,warn`; for example `RUST_LOG=siwx_oidc=debug,tower_http=debug`).
 `SIWXOIDC_LOG_FORMAT=json` switches to one JSON object per line for log aggregation. Secrets,
 tokens and key material are never logged; the signing key appears only as its `kid` (and, for
 a generated key, a public-key fingerprint). A credential that a log line has to refer to (a

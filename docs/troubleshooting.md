@@ -26,7 +26,7 @@ after a deployment.
 
 ## Where to look first
 
-- **Logs.** The default filter is `siwx_oidc=info,tower_http=info,warn`;
+- **Logs.** The default filter is `siwx_oidc=info,tower_http=info,guest_audit=info,warn`;
   override it with `RUST_LOG`. `SIWXOIDC_LOG_FORMAT=json` gives structured
   output. Error responses are logged with a discriminator: `bad_request`,
   `unauthorized`, `unknown_credential`, `service_unavailable` (a dependency is
