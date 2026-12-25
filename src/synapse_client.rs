@@ -33,6 +33,7 @@
 //! parameters and no percent-encoding to get right — unlike the admin API,
 //! which does take a percent-encoded mxid path segment. Do not "unify" the two.
 
+use crate::guest::meeting_judge::ErasableRoom;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use reqwest::Client;
@@ -448,6 +449,39 @@ pub struct SynapseClient {
     deleted_marker_ttl: Option<u64>,
 }
 
+/// What a room delete does (`DELETE /_synapse/admin/v2/rooms/{id}`).
+#[allow(dead_code)] // The delete handler and worker are the first users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteKind {
+    /// Everybody local is made to leave; the room stays stored.
+    Leave,
+    /// Everybody local is made to leave and the room is erased.
+    Purge,
+}
+
+/// Where one of Synapse's delete tasks stands.
+#[allow(dead_code)] // The worker is the first user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteStatus {
+    Scheduled,
+    Active,
+    Complete,
+    Failed,
+    Cancelled,
+    /// A status this code does not know.
+    Other,
+}
+
+/// One entry of `GET /_synapse/admin/v2/rooms/{id}/delete_status`.
+#[allow(dead_code)] // The worker is the first user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTask {
+    pub delete_id: String,
+    pub status: DeleteStatus,
+    /// How many local users Synapse could not make leave.
+    pub failed_to_kick_users: usize,
+}
+
 /// What Synapse answered to `POST /_synapse/mas/delete_device` (8.23): the
 /// strict teardown of flag 1 decides by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,7 +650,9 @@ impl SynapseClient {
     /// `has_cross_signing_keys` are reads, and `publish_did_field` is an
     /// idempotent PUT of a fixed body, so a second attempt cannot duplicate a
     /// side effect. A future non-idempotent admin call would need its own
-    /// opt-out.
+    /// opt-out. [`start_room_delete`](Self::start_room_delete) starts a task and
+    /// still uses this: every refusal that is retried comes before Synapse does
+    /// anything.
     ///
     /// `build` is called once per attempt because a `RequestBuilder` is consumed
     /// by `send()`.
@@ -2037,6 +2073,156 @@ impl SynapseClient {
         let body: StateResponse =
             serde_json::from_str(&resp.body).context("room_state: invalid JSON")?;
         Ok(Some(body.state))
+    }
+
+    /// What Synapse says about one room (`GET /_synapse/admin/v1/rooms/{id}`), or `None`
+    /// for Synapse's own 404. Any other 404 (a proxy, a wrong path) says nothing about
+    /// the room and is an error. Logs as [`room_state`](Self::room_state) does.
+    #[allow(dead_code)] // The delete handler and worker are the first users.
+    pub async fn room_details(&self, room_id: &str) -> Result<Option<serde_json::Value>> {
+        let url = format!(
+            "{}/_synapse/admin/v1/rooms/{}",
+            self.endpoint,
+            urlencoding::encode(room_id)
+        );
+        let started = std::time::Instant::now();
+        let resp = self
+            .admin_request(|http, token| http.get(&url).bearer_auth(token))
+            .await
+            .map_err(without_url)
+            .context("room_details: request failed")?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status;
+        if status == reqwest::StatusCode::NOT_FOUND && is_synapse_not_found(&resp.body) {
+            debug!(%status, elapsed_ms, "room_details: room unknown");
+            return Ok(None);
+        }
+        if !status.is_success() {
+            warn!(%status, elapsed_ms, "room_details failed");
+            anyhow::bail!("room_details: HTTP {status}{}", admin_status_hint(status));
+        }
+        debug!(%status, elapsed_ms, "room_details read");
+        serde_json::from_str(&resp.body)
+            .map(Some)
+            .context("room_details: invalid JSON")
+    }
+
+    /// Ask Synapse to start a delete task for a room
+    /// (`DELETE /_synapse/admin/v2/rooms/{id}`), and return its `delete_id`. The room is
+    /// never blocked and `force_purge` is never sent. It takes an [`ErasableRoom`], so
+    /// only a judged room or a job whose leave was asked for can get here.
+    ///
+    /// It never starts two tasks: [`admin_request`](Self::admin_request) sends a second
+    /// request only where the token was refused (401, 403, and the 500 of an unknown
+    /// administrator), all before Synapse starts a task. A timeout, another 500, a 502
+    /// or a 429 is one request and an error.
+    #[allow(dead_code)] // The delete handler and worker are the first users.
+    pub async fn start_room_delete(&self, room: &ErasableRoom, kind: DeleteKind) -> Result<String> {
+        let url = format!(
+            "{}/_synapse/admin/v2/rooms/{}",
+            self.endpoint,
+            urlencoding::encode(room.room_id())
+        );
+        let body = json!({"block": false, "purge": kind == DeleteKind::Purge});
+        let started = std::time::Instant::now();
+        let resp = self
+            .admin_request(|http, token| http.delete(&url).bearer_auth(token).json(&body))
+            .await
+            .map_err(without_url)
+            .context("start_room_delete: request failed")?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status;
+        if !status.is_success() {
+            warn!(%status, elapsed_ms, "start_room_delete failed");
+            anyhow::bail!(
+                "start_room_delete: HTTP {status}{}",
+                admin_status_hint(status)
+            );
+        }
+        debug!(%status, elapsed_ms, "start_room_delete accepted");
+
+        #[derive(Deserialize)]
+        struct Accepted {
+            delete_id: String,
+        }
+        let accepted: Accepted =
+            serde_json::from_str(&resp.body).context("start_room_delete: invalid JSON")?;
+        Ok(accepted.delete_id)
+    }
+
+    /// The delete tasks Synapse still knows for a room
+    /// (`GET /_synapse/admin/v2/rooms/{id}/delete_status`). Synapse's own 404 means there
+    /// is none; any other 404 is an error.
+    #[allow(dead_code)] // The worker is the first user.
+    pub async fn room_delete_tasks(&self, room_id: &str) -> Result<Vec<DeleteTask>> {
+        let url = format!(
+            "{}/_synapse/admin/v2/rooms/{}/delete_status",
+            self.endpoint,
+            urlencoding::encode(room_id)
+        );
+        let started = std::time::Instant::now();
+        let resp = self
+            .admin_request(|http, token| http.get(&url).bearer_auth(token))
+            .await
+            .map_err(without_url)
+            .context("room_delete_tasks: request failed")?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status;
+        if status == reqwest::StatusCode::NOT_FOUND && is_synapse_not_found(&resp.body) {
+            debug!(%status, elapsed_ms, "room_delete_tasks: no task");
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            warn!(%status, elapsed_ms, "room_delete_tasks failed");
+            anyhow::bail!(
+                "room_delete_tasks: HTTP {status}{}",
+                admin_status_hint(status)
+            );
+        }
+        debug!(%status, elapsed_ms, "room_delete_tasks read");
+
+        #[derive(Deserialize)]
+        struct Tasks {
+            results: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            delete_id: String,
+            status: String,
+            shutdown_room: Option<Shutdown>,
+        }
+        #[derive(Deserialize)]
+        struct Shutdown {
+            #[serde(default)]
+            failed_to_kick_users: Vec<serde::de::IgnoredAny>,
+        }
+        // `serde_json`'s error names a position, never the content.
+        let tasks: Tasks =
+            serde_json::from_str(&resp.body).context("room_delete_tasks: invalid JSON")?;
+        Ok(tasks
+            .results
+            .into_iter()
+            .map(|e| DeleteTask {
+                delete_id: e.delete_id,
+                status: match e.status.as_str() {
+                    "scheduled" => DeleteStatus::Scheduled,
+                    "active" => DeleteStatus::Active,
+                    "complete" => DeleteStatus::Complete,
+                    "failed" => DeleteStatus::Failed,
+                    "cancelled" => DeleteStatus::Cancelled,
+                    _ => DeleteStatus::Other,
+                },
+                failed_to_kick_users: e.shutdown_room.map_or(0, |s| s.failed_to_kick_users.len()),
+            })
+            .collect())
+    }
+}
+
+/// A transport error without its URL: the URL of a room call names the room.
+fn without_url(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast::<reqwest::Error>() {
+        Ok(e) => e.without_url().into(),
+        Err(e) => e,
     }
 }
 
@@ -4741,6 +4927,301 @@ mod tests {
             !format!("{err:#}").contains(ROOM_SECRET),
             "no body in the error"
         );
+        handle.abort();
+    }
+
+    // -- deleting a room ------------------------------------------------------
+
+    const DOOMED: &str = "!abc:example.org";
+    const DOOMED_PATH: &str = "%21abc%3Aexample.org";
+
+    /// One reply of the room mock: status, body, and how long it waits first.
+    type RoomReply = (u16, serde_json::Value, std::time::Duration);
+
+    fn reply(status: u16, body: serde_json::Value) -> RoomReply {
+        (status, body, std::time::Duration::ZERO)
+    }
+
+    /// A mock that answers the replies in order (the last one repeats) and records
+    /// every request except the admin mint's existence probe.
+    async fn room_mock(
+        replies: Vec<RoomReply>,
+    ) -> Option<(
+        SynapseClient,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use axum::extract::Request;
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+
+        let log: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
+        let seen = log.clone();
+        let app = axum::Router::new()
+            .route(
+                "/_synapse/mas/is_localpart_available",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"errcode": "M_USER_IN_USE", "error": "taken"})),
+                    )
+                }),
+            )
+            .fallback(move |req: Request| {
+                let (seen, replies) = (seen.clone(), replies.clone());
+                async move {
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_string();
+                    let authorization = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(RecordedRequest {
+                            method,
+                            path,
+                            authorization,
+                            body,
+                        });
+                        seen.len() - 1
+                    };
+                    let (status, body, wait) = replies[n.min(replies.len() - 1)].clone();
+                    tokio::time::sleep(wait).await;
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        body.to_string(),
+                    )
+                        .into_response()
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral mock-synapse port");
+        let addr = listener.local_addr().expect("mock-synapse local_addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock-synapse");
+        });
+        let client = SynapseClient::new(&format!("http://{addr}"), "shared-secret");
+        match with_redis_mint(client).await {
+            Some(client) => Some((client, log, handle)),
+            None => {
+                handle.abort();
+                None
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn room_delete_details_wire_shape_unknown_and_other_404() {
+        let Some((client, log, handle)) = room_mock(vec![
+            reply(200, json!({"room_id": DOOMED, "name": ROOM_SECRET})),
+            reply(
+                404,
+                json!({"errcode": "M_NOT_FOUND", "error": "Room not found"}),
+            ),
+            reply(
+                404,
+                json!({"errcode": "M_UNRECOGNIZED", "error": ROOM_SECRET}),
+            ),
+            reply(500, json!({"error": ROOM_SECRET})),
+        ])
+        .await
+        else {
+            return;
+        };
+        let logs = siwx_oidc::test_support::LogCapture::start();
+        let details = client.room_details(DOOMED).await.unwrap().unwrap();
+        assert_eq!(details["room_id"], DOOMED);
+        assert!(client.room_details(DOOMED).await.unwrap().is_none());
+        for _ in 0..2 {
+            let err = client.room_details(DOOMED).await.expect_err("is Err");
+            assert!(!format!("{err:#}").contains(ROOM_SECRET));
+        }
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(
+            recorded[0].path,
+            format!("/_synapse/admin/v1/rooms/{DOOMED_PATH}")
+        );
+        let out = logs.output();
+        assert!(out.contains("room_details failed"), "{out}");
+        assert!(!out.contains(ROOM_SECRET), "no body in the log: {out}");
+        assert!(!out.contains("abc"), "no room id in the log: {out}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn room_delete_leave_and_purge_wire_shape() {
+        let Some((client, log, handle)) = room_mock(vec![
+            reply(200, json!({"delete_id": "d1"})),
+            reply(200, json!({"delete_id": "d2"})),
+        ])
+        .await
+        else {
+            return;
+        };
+        let room = ErasableRoom::for_test(DOOMED);
+        let id = client.start_room_delete(&room, DeleteKind::Leave).await;
+        assert_eq!(id.unwrap(), "d1");
+        let id = client.start_room_delete(&room, DeleteKind::Purge).await;
+        assert_eq!(id.unwrap(), "d2");
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for (request, purge) in recorded.iter().zip([false, true]) {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(
+                request.path,
+                format!("/_synapse/admin/v2/rooms/{DOOMED_PATH}")
+            );
+            // Exactly these two fields: never force_purge.
+            assert_eq!(request.body, json!({"block": false, "purge": purge}));
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn room_delete_is_sent_once_on_500_502_and_429() {
+        for status in [500, 502, 429, 400, 404] {
+            let Some((client, log, handle)) = room_mock(vec![reply(
+                status,
+                json!({"errcode": "M_UNKNOWN", "error": ROOM_SECRET}),
+            )])
+            .await
+            else {
+                return;
+            };
+            let room = ErasableRoom::for_test(DOOMED);
+            let err = client
+                .start_room_delete(&room, DeleteKind::Purge)
+                .await
+                .expect_err("is Err");
+            assert!(err.to_string().contains(&status.to_string()), "{err}");
+            assert!(!format!("{err:#}").contains(ROOM_SECRET));
+            assert_eq!(log.lock().unwrap().len(), 1, "status {status}");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn room_delete_is_sent_once_on_a_timeout() {
+        let Some((mut client, log, handle)) = room_mock(vec![(
+            200,
+            json!({"delete_id": "late"}),
+            std::time::Duration::from_secs(3),
+        )])
+        .await
+        else {
+            return;
+        };
+        client.http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let room = ErasableRoom::for_test(DOOMED);
+        let err = client
+            .start_room_delete(&room, DeleteKind::Leave)
+            .await
+            .expect_err("a timeout is Err");
+        // A caller may log the error: it must not carry the URL with the room id.
+        assert!(!format!("{err:#} {err:?}").contains("abc"), "{err:?}");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn room_delete_is_sent_again_only_after_a_new_token() {
+        for (status, body) in [
+            (401, json!({"errcode": "M_UNKNOWN_TOKEN"})),
+            (500, json!({"error": MAS_USER_NOT_FOUND})),
+        ] {
+            let Some((client, log, handle)) = room_mock(vec![
+                reply(status, body),
+                reply(200, json!({"delete_id": "d1"})),
+            ])
+            .await
+            else {
+                return;
+            };
+            let room = ErasableRoom::for_test(DOOMED);
+            let id = client.start_room_delete(&room, DeleteKind::Purge).await;
+            assert_eq!(id.unwrap(), "d1");
+            let recorded = log.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 2, "status {status}");
+            assert_ne!(recorded[0].authorization, recorded[1].authorization);
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn room_delete_tasks_parse_and_404_is_no_task() {
+        let Some((client, log, handle)) = room_mock(vec![
+            reply(
+                200,
+                json!({"results": [
+                    {"delete_id": "a", "status": "complete", "shutdown_room":
+                        {"kicked_users": [], "failed_to_kick_users": ["@x:h", "@y:h"]}},
+                    {"delete_id": "b", "status": "active", "shutdown_room": null},
+                    {"delete_id": "c", "status": "scheduled"},
+                    {"delete_id": "d", "status": "failed", "error": "x"},
+                    {"delete_id": "e", "status": "cancelled"},
+                    {"delete_id": "f", "status": "something_new"},
+                ]}),
+            ),
+            reply(
+                404,
+                json!({"errcode": "M_NOT_FOUND", "error": "No delete task"}),
+            ),
+            reply(404, json!({"errcode": "M_UNRECOGNIZED"})),
+            reply(500, json!({"error": ROOM_SECRET})),
+        ])
+        .await
+        else {
+            return;
+        };
+        let logs = siwx_oidc::test_support::LogCapture::start();
+        let tasks = client.room_delete_tasks(DOOMED).await.unwrap();
+        let got: Vec<_> = tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.delete_id.as_str(),
+                    t.status.clone(),
+                    t.failed_to_kick_users,
+                )
+            })
+            .collect();
+        use DeleteStatus::*;
+        assert_eq!(
+            got,
+            [
+                ("a", Complete, 2),
+                ("b", Active, 0),
+                ("c", Scheduled, 0),
+                ("d", Failed, 0),
+                ("e", Cancelled, 0),
+                ("f", Other, 0),
+            ]
+        );
+        assert!(client.room_delete_tasks(DOOMED).await.unwrap().is_empty());
+        // Any other 404 says nothing about tasks.
+        assert!(client.room_delete_tasks(DOOMED).await.is_err());
+        let err = client.room_delete_tasks(DOOMED).await.expect_err("is Err");
+        assert!(!format!("{err:#}").contains(ROOM_SECRET));
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(
+            recorded[0].path,
+            format!("/_synapse/admin/v2/rooms/{DOOMED_PATH}/delete_status")
+        );
+        let out = logs.output();
+        assert!(!out.contains(ROOM_SECRET), "no body in the log: {out}");
+        assert!(!out.contains("abc"), "no room id in the log: {out}");
         handle.abort();
     }
 }

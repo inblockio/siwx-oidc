@@ -136,6 +136,14 @@ impl ErasableRoom {
     pub fn room_id(&self) -> &str {
         &self.room_id
     }
+
+    /// For the tests of the calls to Synapse.
+    #[cfg(test)]
+    pub(crate) fn for_test(room_id: &str) -> Self {
+        Self {
+            room_id: room_id.to_string(),
+        }
+    }
 }
 
 /// Whether `caller` (a Matrix user id) may delete the room. The first failed check ends it.
