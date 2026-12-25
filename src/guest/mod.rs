@@ -13,7 +13,7 @@ pub mod claim;
 pub mod handoff;
 pub mod invite;
 pub mod layers;
-#[allow(dead_code)] // Nothing calls it yet: the delete handler comes next.
+pub mod meeting_delete;
 pub mod meeting_judge;
 pub mod orphan;
 pub mod reaper;

@@ -3,7 +3,8 @@
 //! Every event is a `tracing` event with `target: "guest_audit"` and an `event` field; an
 //! alert is the same target at level `error` with an `alert` field. Nothing here takes a
 //! name, an e-mail, a secret or a token: the fields are counts, reason classes, routes and
-//! the opaque host and guest identifiers. Events:
+//! the opaque host and guest identifiers. The one exception is `meeting_delete`, which
+//! names the room: the watch over deletions needs it, and no other line may. Events:
 //!
 //! | `event` | Emitted by | Fields |
 //! |---|---|---|
@@ -14,7 +15,7 @@
 //! | `guest_reap` | the reaper, per teardown | `reason`, `outcome`, `attempts` |
 //! | `guest_control_changed` | the reaper, when `guest:control` or `guest:banned_hosts` differ from the last tick | `disabled`, `reap_before`, `banned_hosts` |
 //! | `guest_orphan` | the orphan scan | `localpart` |
-//!
+//! | `meeting_delete` | `POST /guest/meetings/delete`, once the caller is known | `step` (`accepted`, `refused`), `code` (refused only), `caller`, `room`, `creator` (both once known) |
 //! | `guest_claimed` | `POST /guest/claim/finish`, at the commit | `localpart`, `invite_id`, `credential` (fingerprint) |
 //!
 //! Alerts: `reaping_stuck`,
@@ -48,6 +49,14 @@ pub async fn refused(redis: &RedisClient, route: &'static str, reason: &str) {
 /// fingerprint. No name, no e-mail.
 pub fn claimed(localpart: &str, invite_id: &str, credential: &str) {
     info!(target: "guest_audit", event = "guest_claimed", localpart, invite_id, credential);
+}
+
+pub fn meeting_delete_accepted(caller: &str, room: &str, creator: &str) {
+    info!(target: "guest_audit", event = "meeting_delete", step = "accepted", caller, room, creator);
+}
+
+pub fn meeting_delete_refused(code: &str, caller: &str, room: Option<&str>, creator: Option<&str>) {
+    info!(target: "guest_audit", event = "meeting_delete", step = "refused", code, caller, room, creator);
 }
 
 pub fn reap(reason: &'static str, outcome: &'static str, attempts: u64) {

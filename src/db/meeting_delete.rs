@@ -6,6 +6,7 @@
 //! | `meeting:delete:due` | ZSET `sha -> when the worker looks next`, unfinished jobs only |
 //! | `meeting:delete:by_caller/{username}` | SET of the sha of this person's jobs |
 //! | `meeting:delete:lease/{sha}` | the worker's owner token, with a `PX` lifetime |
+//! | `meeting:delete:rate/{username}`, `meeting:delete:rate-all` | new jobs in the running hour |
 //!
 //! States: `asked` to `closing` (with `leave_asked`, before the first call to Synapse) to
 //! `erased`, or `asked` to `refused`. An unfinished job has no time limit; a finished one
@@ -317,6 +318,68 @@ for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
 end
 return out
 "#;
+
+/// New jobs an hour, per person and for the whole server.
+pub const NEW_PER_CALLER_HOUR: u64 = 20;
+pub const NEW_PER_SERVER_HOUR: u64 = 60;
+/// The server-wide counter of new jobs.
+pub const RATE_ALL_KEY: &str = "meeting:delete:rate-all";
+
+pub fn rate_key(username: &str) -> String {
+    format!("meeting:delete:rate/{username}")
+}
+
+/// `KEYS`: the person's counter, the server's. `ARGV`: their limits, the window in
+/// seconds. Returns how long to wait, or 0 after counting one in both.
+const TAKE_SLOT: &str = r#"
+local wait = 0
+for i = 1, 2 do
+  if tonumber(redis.call('GET', KEYS[i]) or '0') >= tonumber(ARGV[i]) then
+    local ttl = redis.call('TTL', KEYS[i])
+    if ttl < 0 then
+      redis.call('EXPIRE', KEYS[i], ARGV[3])
+      ttl = tonumber(ARGV[3])
+    end
+    wait = math.max(wait, ttl, 1)
+  end
+end
+if wait > 0 then return wait end
+for i = 1, 2 do
+  redis.call('INCR', KEYS[i])
+  if redis.call('TTL', KEYS[i]) < 0 then redis.call('EXPIRE', KEYS[i], ARGV[3]) end
+end
+return 0
+"#;
+
+/// `KEYS`: the two counters.
+const RETURN_SLOT: &str = r#"
+for i = 1, 2 do
+  if tonumber(redis.call('GET', KEYS[i]) or '0') > 0 then redis.call('DECR', KEYS[i]) end
+end
+return 1
+"#;
+
+/// Count one new job of `username` before it is made. `Some(seconds)`: over a limit, to
+/// be asked again after them, and nothing was counted.
+pub async fn take_slot(db: &RedisClient, username: &str) -> Result<Option<u64>> {
+    let wait: u64 = eval(
+        db,
+        TAKE_SLOT,
+        &[&rate_key(username), RATE_ALL_KEY],
+        &[
+            &NEW_PER_CALLER_HOUR.to_string(),
+            &NEW_PER_SERVER_HOUR.to_string(),
+            "3600",
+        ],
+    )
+    .await?;
+    Ok((wait > 0).then_some(wait))
+}
+
+/// Give the slot back: no new job came of it.
+pub async fn return_slot(db: &RedisClient, username: &str) -> Result<()> {
+    eval(db, RETURN_SLOT, &[&rate_key(username), RATE_ALL_KEY], &[]).await
+}
 
 /// Run one script.
 async fn eval<T: FromRedisValue>(

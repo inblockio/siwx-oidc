@@ -1900,6 +1900,9 @@ pub async fn main() {
 
     // Guest mode (S1): a misconfigured guest path exits non-zero here, before anything binds.
     crate::guest::validate_guest_config(&config).unwrap_or_else(|e| panic!("FATAL: {e}"));
+    config
+        .meeting_delete_old_rooms_before_ms()
+        .unwrap_or_else(|e| panic!("FATAL: {e}"));
 
     // SS4: flag 1 requires flag 2; a refused combination exits here, before anything binds.
     config
