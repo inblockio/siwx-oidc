@@ -636,7 +636,9 @@ mod tests {
         }
         async fn closing(&self) {
             self.create().await;
-            assert!(mark_asked(&self.db, &self.room, &self.id().await).await.unwrap());
+            assert!(mark_asked(&self.db, &self.room, &self.id().await)
+                .await
+                .unwrap());
         }
         /// The id of the job that stands, empty if none does.
         async fn id(&self) -> String {
@@ -779,7 +781,10 @@ mod tests {
     #[tokio::test]
     async fn mark_asked_only_while_asked_and_then_never_refused() {
         let Some(e) = env().await else { return };
-        assert!(!mark_asked(&e.db, &e.room, &e.id().await).await.unwrap(), "no job");
+        assert!(
+            !mark_asked(&e.db, &e.room, &e.id().await).await.unwrap(),
+            "no job"
+        );
         assert!(get(&e.db, &e.room).await.unwrap().is_none());
         e.closing().await;
         let job = e.job().await;

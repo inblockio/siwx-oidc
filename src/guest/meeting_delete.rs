@@ -252,7 +252,11 @@ impl Request<'_> {
 }
 
 fn accepted(state: JobState) -> Response {
-    (StatusCode::ACCEPTED, Json(json!({ "state": state.as_str() }))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "state": state.as_str() })),
+    )
+        .into_response()
 }
 
 fn store_failed(e: anyhow::Error) -> Response {
@@ -333,9 +337,7 @@ mod tests {
     use crate::config::Config;
     use crate::synapse_client::SynapseClient;
     use serde_json::{json, Value};
-    use siwx_oidc::db::guest_invites::{
-        by_room_key, guest_account_key, invite_key, CONTROL_KEY,
-    };
+    use siwx_oidc::db::guest_invites::{by_room_key, guest_account_key, invite_key, CONTROL_KEY};
     use siwx_oidc::db::guest_records::{by_invite_key, DUE_KEY as GUEST_DUE_KEY};
     use siwx_oidc::db::meeting_delete::{self as job, JobState, NewJob};
     use siwx_oidc::db::{DBClient, RedisClient, TokenKind, TokenMetadata};
@@ -346,9 +348,6 @@ mod tests {
 
     const SERVER: &str = "example.org";
     const PATH: &str = "/guest/meetings/delete";
-
-    /// The server-wide counter is one key, so the tests take turns.
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// What happens to the world when Synapse's state is read for the second time.
     #[derive(Clone, Copy, PartialEq)]
@@ -405,14 +404,26 @@ mod tests {
                 &h,
                 json!({"users": {h.clone(): 100}}),
             ),
-            ev(room, "m.room.join_rules", "", &h, json!({"join_rule": "invite"})),
+            ev(
+                room,
+                "m.room.join_rules",
+                "",
+                &h,
+                json!({"join_rule": "invite"}),
+            ),
             ev(room, "io.inblock.meet", "", &h, json!({"ended": true})),
         ]
     }
 
     fn member(room: &str, localpart: &str, membership: &str) -> Value {
         let user = mxid(localpart);
-        ev(room, "m.room.member", &user, &user, json!({"membership": membership}))
+        ev(
+            room,
+            "m.room.member",
+            &user,
+            &user,
+            json!({"membership": membership}),
+        )
     }
 
     struct Env {
@@ -426,7 +437,13 @@ mod tests {
         _turn: tokio::sync::MutexGuard<'static, ()>,
     }
 
-    async fn token_for(redis: &RedisClient, user: &str, did: &str, scope: &str, exp: i64) -> String {
+    async fn token_for(
+        redis: &RedisClient,
+        user: &str,
+        did: &str,
+        scope: &str,
+        exp: i64,
+    ) -> String {
         let token = format!("mat_{}", nonce());
         let meta = TokenMetadata {
             username: user.into(),
@@ -455,10 +472,11 @@ mod tests {
             async move {
                 let path = req.uri().path().to_string();
                 let method = req.method().clone();
-                let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
-                let reply = |code: u16, v: Value| {
-                    (StatusCode::from_u16(code).unwrap(), v.to_string())
-                };
+                let body = axum::body::to_bytes(req.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let reply =
+                    |code: u16, v: Value| (StatusCode::from_u16(code).unwrap(), v.to_string());
                 if path.starts_with("/_synapse/admin/v2/rooms/") && method == "DELETE" {
                     let mut m = mock.lock().unwrap();
                     m.deletes.push(serde_json::from_slice(&body).unwrap());
@@ -467,7 +485,11 @@ mod tests {
                 let Some(rest) = path.strip_prefix("/_synapse/admin/v1/rooms/") else {
                     return reply(200, json!({}));
                 };
-                let read = if rest.ends_with("/state") { "state" } else { "details" };
+                let read = if rest.ends_with("/state") {
+                    "state"
+                } else {
+                    "details"
+                };
                 let (room, caller, replace) = {
                     let mut m = mock.lock().unwrap();
                     let mut replace = false;
@@ -517,7 +539,7 @@ mod tests {
     }
 
     async fn env_with(edit: impl Fn(&mut Config)) -> Option<Env> {
-        let turn = TURN.lock().await;
+        let turn = crate::guest::TURN_ON_DB_8.lock().await;
         let redis = siwx_oidc::test_support::redis_db(8).await?;
         redis.del_raw(job::RATE_ALL_KEY).await.unwrap();
         redis.del_raw(CONTROL_KEY).await.unwrap();
@@ -615,7 +637,11 @@ mod tests {
         async fn counted(&self) -> (u64, u64) {
             let n = |v: Option<String>| v.map_or(0, |v| v.parse().unwrap());
             (
-                n(self.redis.get_raw(&job::rate_key(&self.host)).await.unwrap()),
+                n(self
+                    .redis
+                    .get_raw(&job::rate_key(&self.host))
+                    .await
+                    .unwrap()),
                 n(self.redis.get_raw(job::RATE_ALL_KEY).await.unwrap()),
             )
         }
@@ -636,7 +662,10 @@ mod tests {
         };
         assert_eq!(e.delete_as("mat_unknown").await, code(503, "disabled"));
         assert_eq!(e.delete().await, code(503, "disabled"));
-        assert_eq!((e.reads(), e.deletes().len(), e.job_state().await), (0, 0, None));
+        assert_eq!(
+            (e.reads(), e.deletes().len(), e.job_state().await),
+            (0, 0, None)
+        );
         assert_eq!(e.list_as(&e.token).await, (200, json!({"jobs": []})));
     }
 
@@ -663,7 +692,10 @@ mod tests {
             assert_eq!(e.delete_as(token).await, want);
             assert_eq!(e.list_as(token).await.0, want.0, "the list: {}", want.1);
         }
-        assert_eq!((e.reads(), e.deletes().len(), e.job_state().await), (0, 0, None));
+        assert_eq!(
+            (e.reads(), e.deletes().len(), e.job_state().await),
+            (0, 0, None)
+        );
     }
 
     /// On purpose: who may make guest links says nothing about who may delete their room.
@@ -709,7 +741,10 @@ mod tests {
         }
         let r = e.send(&e.token, format!("{{{}", " ".repeat(5000))).await;
         assert_eq!(r.status().as_u16(), 413);
-        assert_eq!((e.reads(), e.deletes().len(), e.job_state().await), (0, 0, None));
+        assert_eq!(
+            (e.reads(), e.deletes().len(), e.job_state().await),
+            (0, 0, None)
+        );
     }
 
     #[tokio::test]
@@ -735,16 +770,26 @@ mod tests {
     #[tokio::test]
     async fn e_the_limits_count_new_jobs_and_say_when_to_come_back() {
         let Some(e) = env().await else { return };
-        for (key, at) in [(job::rate_key(&e.host), "20"), (job::RATE_ALL_KEY.into(), "60")] {
+        for (key, at) in [
+            (job::rate_key(&e.host), "20"),
+            (job::RATE_ALL_KEY.into(), "60"),
+        ] {
             e.redis.set_raw(&key, at).await.unwrap();
             let r = e.send(&e.token, e.body()).await;
             assert_eq!(r.status().as_u16(), 429);
-            let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+            let wait: u64 = r.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
             assert!((1..=3600).contains(&wait), "{wait}");
             assert_eq!(r.headers()["access-control-allow-origin"], "*");
             e.redis.del_raw(&key).await.unwrap();
         }
-        assert_eq!((e.reads(), e.deletes().len(), e.job_state().await), (0, 0, None));
+        assert_eq!(
+            (e.reads(), e.deletes().len(), e.job_state().await),
+            (0, 0, None)
+        );
     }
 
     #[tokio::test]
@@ -761,7 +806,10 @@ mod tests {
         let key = job::rate_key(&e.host);
         e.redis.sadd_raw(&key, "not a counter").await.unwrap();
         assert_eq!(e.delete().await, code(503, "unavailable"));
-        assert_eq!((e.reads(), e.deletes().len(), e.job_state().await), (0, 0, None));
+        assert_eq!(
+            (e.reads(), e.deletes().len(), e.job_state().await),
+            (0, 0, None)
+        );
     }
 
     #[tokio::test]
@@ -787,10 +835,9 @@ mod tests {
     /// Somebody writes the marker into a team room: the marker alone never counts.
     #[tokio::test]
     async fn f_a_forged_marker_in_a_team_room_is_refused() {
-        let Some(e) = env_with(|c| {
-            c.meeting_delete_old_rooms_before = Some("1970-01-01T00:00:01Z".into())
-        })
-        .await
+        let Some(e) =
+            env_with(|c| c.meeting_delete_old_rooms_before = Some("1970-01-01T00:00:01Z".into()))
+                .await
         else {
             return;
         };
@@ -805,10 +852,9 @@ mod tests {
 
     #[tokio::test]
     async fn f_an_old_room_of_its_only_administrator_is_accepted() {
-        let Some(e) = env_with(|c| {
-            c.meeting_delete_old_rooms_before = Some("2000-01-01T00:00:00Z".into())
-        })
-        .await
+        let Some(e) =
+            env_with(|c| c.meeting_delete_old_rooms_before = Some("2000-01-01T00:00:00Z".into()))
+                .await
         else {
             return;
         };
@@ -828,7 +874,9 @@ mod tests {
             .await
             .unwrap();
         for (field, value) in [("host", host), ("state", "active")] {
-            e.redis.hset_raw_for_test(&invite_key(&id), field, value).await;
+            e.redis
+                .hset_raw_for_test(&invite_key(&id), field, value)
+                .await;
         }
         let record = guest_account_key(&guest);
         for (field, value) in [("state", "active"), ("deadline", "9999999999")] {
@@ -996,7 +1044,12 @@ mod tests {
         let named: Vec<&str> = out.lines().filter(|l| l.contains(&e.room)).collect();
         assert_eq!(named.len(), 2, "{out}");
         for (line, step) in named.iter().zip(["refused", "accepted"]) {
-            for part in ["meeting_delete", step, e.host.as_str(), mxid(&e.host).as_str()] {
+            for part in [
+                "meeting_delete",
+                step,
+                e.host.as_str(),
+                mxid(&e.host).as_str(),
+            ] {
                 assert!(line.contains(part), "{part} in {line}");
             }
         }
