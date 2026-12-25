@@ -116,6 +116,20 @@ REACHABILITY_PROOFS: List[Tuple[str, str, List[str], str]] = [
 ]
 
 
+# Deleting a meeting (MeetingDelete.tla). Not part of the login state ledger, so
+# these run after it, one at a time, with a time budget of their own.
+# (module, config, violated invariant; None = must pass, description)
+DELETE_MODELS: List[Tuple[str, str, Optional[str], str]] = [
+    ("MeetingDelete.tla", "MC_MeetingDelete.cfg", None, "safety"),
+    ("MeetingDelete.tla", "MC_MeetingDeleteLive.cfg", None, "liveness"),
+    ("MeetingDelete.tla", "Legacy_DeletePurgeOccupied.cfg", "NoPurgeWhileIn", "no rule 3"),
+    ("MeetingDelete.tla", "Legacy_DeleteJobOverwritten.cfg", "OneLiveJob", "job written over another"),
+    ("MeetingDelete.tla", "Legacy_DeleteRefusedAfterAsked.cfg", "RefusedNeverCalled", "refused after leave_asked"),
+    ("MeetingDelete.tla", "Legacy_DeleteJobExpires.cfg", "PromiseKept", "unfinished job expires"),
+]
+DELETE_BUDGET_S = 90.0
+
+
 @dataclass
 class TlcResult:
     module: str
@@ -581,6 +595,26 @@ def main() -> int:
         print(f"Total TLC wall time: {total_elapsed:.2f}s (budget: 60.0s)")
         if total_elapsed > 60.0:
             print("ERROR: TLC total wall time exceeded 60s CI budget", file=sys.stderr)
+            failed = True
+
+        print("=== TLC meeting delete ===")
+        delete_t0 = time.monotonic()
+        for module, cfg, must_violate, desc in DELETE_MODELS:
+            res = run_tlc(jar, module, cfg, desc, work_root, min(4, os.cpu_count() or 2), specte_flags)
+            if must_violate is None:
+                ok = res.returncode == 0
+                detail = f"{res.distinct_states} distinct states"
+            else:
+                ok = res.returncode != 0 and res.violated_invariant == must_violate
+                detail = f"violated={res.violated_invariant}, must be {must_violate}"
+            print(f"  [{'PASS' if ok else 'FAIL'}] {cfg}: {detail} in {res.elapsed_s:.2f}s")
+            if not ok:
+                failed = True
+                print(res.output, file=sys.stderr)
+        delete_elapsed = time.monotonic() - delete_t0
+        print(f"Meeting delete wall time: {delete_elapsed:.2f}s (budget: {DELETE_BUDGET_S:.0f}s)")
+        if delete_elapsed > DELETE_BUDGET_S:
+            print("ERROR: meeting delete models exceeded their CI budget", file=sys.stderr)
             failed = True
 
         if failed:

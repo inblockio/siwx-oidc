@@ -38,3 +38,53 @@ Tests emit one JSON line per verified canonical state:
 
 Pass `--markers <log-glob>... --enforce-owned` to `scripts/check-tla-ledger.py` to fail whenever
 any `OWNED` canonical state lacks an `asserted` test marker.
+
+## Deleting a meeting (`MeetingDelete.tla`)
+
+One room. The actors are the host's page (it may send the request twice), a second host who may
+open the meeting again, two workers with a lease that can expire, Synapse's delete task, crashes
+of the service between two steps, and Synapse being down, losing an answer or failing a task (a
+bounded number of times). The model is written from the design, before the code; no test ties the
+code to it yet.
+
+**Safety** (`MC_MeetingDelete.cfg`):
+
+| Property | Meaning |
+|---|---|
+| `NoUnjudgedCall` | Synapse is asked for nothing without a job that was judged and has `leave_asked` |
+| `NoPurgeWhileIn` | no worker calls the purge after reading somebody in, or empty for less than 60 s |
+| `RefusedNeverCalled` | a REFUSED job never led to a call |
+| `OneLiveJob` | an unfinished job is never replaced by a second one |
+| `ErasedIsErased` | ERASED only when the room is gone and a purge was seen complete |
+| `PromiseKept` | once `leave_asked` is written, the job stays until the room is gone |
+
+**Liveness** (`MC_MeetingDeleteLive.cfg`), if Synapse answers again some day and the workers keep
+running: a job with `leave_asked` ends in ERASED, and a job in ASKED ends in ERASED or REFUSED.
+It runs with one request, because two are too many states for the CI budget.
+
+**Controls that must fail:**
+
+| Config | What is taken away | Fails |
+|---|---|---|
+| `Legacy_DeletePurgeOccupied.cfg` | worker rule 3 (somebody is in: leave) | `NoPurgeWhileIn` |
+| `Legacy_DeleteJobOverwritten.cfg` | the job is written only if absent | `OneLiveJob` |
+| `Legacy_DeleteRefusedAfterAsked.cfg` | nobody judges after `leave_asked` | `RefusedNeverCalled` |
+| `Legacy_DeleteJobExpires.cfg` | the time limit removes finished jobs only | `PromiseKept` |
+
+**What the code has to do, as the model assumes it:** `leave_asked` and REFUSED are each written
+only while the job is still in the state that was judged, in one step. No property here fails if
+`leave_asked` is written without that check.
+
+**Left out:** the checks behind a judgement (here: the room exists and its marker says ended),
+guest invites, the 2 minutes before a worker judges an ASKED job (it may at once), backoff, more
+than one room, Redis losing data, and a request or worker still running when a finished record
+expires days later. `empty_since` is only cleared by a tick that sees somebody, so a visit between
+two ticks does not restart the 60 s. Somebody who comes back between a worker's read and its purge
+call is removed with everybody else; the design accepts that.
+
+Run: `scripts/check-tla-ledger.py` runs all six after the login models, with a budget of their
+own. They are not part of the state ledger. One config by hand:
+
+```bash
+cd spec/tla && java -cp /path/to/tla2tools.jar tlc2.TLC -workers 4 -config MC_MeetingDelete.cfg MeetingDelete.tla
+```
