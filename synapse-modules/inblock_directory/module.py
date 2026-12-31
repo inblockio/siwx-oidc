@@ -2,7 +2,8 @@
 #
 # Copyright 2026 inblock.io assets GmbH
 #
-# Directory search for admitted service accounts.
+# Directory search for admitted service accounts (v1, in this file) and by a person's
+# signed pass (v2, pass_search.py). Each is there only when its setting is.
 #
 # A service (for example a node's share dialog) asks "whom may this asker find
 # under this term?" and gets exactly the rows Synapse's own user directory would
@@ -21,20 +22,26 @@
 # config.userdirectory.user_directory_search_enabled,
 # config.ratelimiting.rc_user_directory, plus Ratelimiter and StoreError.
 #
+# The search by pass calls further internals, listed at the top of pass_search.py,
+# pass_check.py and contacts.py.
+#
 # Nothing in this file may log, echo or put into an exception message the search
 # term or the request body: the term is private to the asker.
 
 import json
 import logging
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from twisted.internet.defer import CancelledError
 
 from synapse.api.errors import StoreError
 from synapse.api.ratelimiting import Ratelimiter
+from synapse.config.ratelimiting import RatelimitSettings
 from synapse.module_api import DirectServeJsonResource, ModuleApi
 from synapse.module_api.errors import (
     Codes,
@@ -43,6 +50,9 @@ from synapse.module_api.errors import (
     SynapseError,
 )
 from synapse.types import UserID
+
+from inblock_directory import pass_search
+from inblock_directory.pass_search import PassSearchResource, PassSettings
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +83,16 @@ DEFAULT_MAX_LIMIT = 20
 MAX_LIMIT_CEILING = 50
 MXID_MAX_CHARS = 255
 
-_CONFIG_KEYS = {"admitted_services", "max_limit", "guest_user_type", "did_field"}
+_CONFIG_KEYS = {
+    "admitted_services",
+    "max_limit",
+    "guest_user_type",
+    "did_field",
+    "pass",
+}
+_PASS_URL_KEYS = ("issuer", "receiver", "jwks_url")
+# The limits of the search by pass, per second and in one burst.
+_PASS_LIMITS = {"rc_person": (1.0, 30), "rc_app": (10.0, 200)}
 
 
 def _is_mxid(value: object) -> bool:
@@ -88,16 +107,80 @@ def _is_mxid(value: object) -> bool:
     )
 
 
+def _is_url(value: object) -> bool:
+    """An http or https address with a host, without spaces or control characters."""
+    if not isinstance(value, str) or not value.isprintable() or " " in value:
+        return False
+    try:
+        parts = urlsplit(value)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def _parse_limit(name: str, value: object) -> RatelimitSettings:
+    per_second, burst_count = _PASS_LIMITS[name]
+    if not isinstance(value, dict) or not set(value) <= {"per_second", "burst_count"}:
+        raise ConfigError(f"pass.{name} takes per_second and burst_count")
+    per_second = value.get("per_second", per_second)
+    if (
+        type(per_second) not in (int, float)
+        or not math.isfinite(per_second)
+        or per_second <= 0
+    ):
+        raise ConfigError(f"pass.{name}.per_second must be a number above 0")
+    burst_count = value.get("burst_count", burst_count)
+    if type(burst_count) is not int or burst_count < 1:
+        raise ConfigError(f"pass.{name}.burst_count must be an integer from 1 up")
+    return RatelimitSettings(f"pass.{name}", per_second, burst_count)
+
+
+def _parse_pass(value: object) -> PassSettings:
+    """The `pass` setting. Anything wrong or missing stops the start."""
+    if not isinstance(value, dict):
+        raise ConfigError("pass must be a mapping")
+    unknown = sorted(str(k) for k in set(value) - {*_PASS_URL_KEYS, *_PASS_LIMITS})
+    if unknown:
+        raise ConfigError(f"unknown pass setting(s): {', '.join(unknown)}")
+    for name in _PASS_URL_KEYS:
+        if not _is_url(value.get(name)):
+            raise ConfigError(f"pass.{name} must be an http or https address")
+    keys_at = urlsplit(value["jwks_url"])
+    if keys_at.path in ("", "/") or keys_at.query or keys_at.fragment:
+        # The issuer's metadata is looked for beside the keys.
+        raise ConfigError("pass.jwks_url must be an address with a path and no query")
+    return PassSettings(
+        issuer=value["issuer"],
+        receiver=value["receiver"],
+        jwks_url=value["jwks_url"],
+        **{
+            name: _parse_limit(name, value[name] if name in value else {})
+            for name in _PASS_LIMITS
+        },
+    )
+
+
 @dataclass(frozen=True)
 class DirectoryConfig:
+    # Empty: no search for services (v1).
     admitted_services: frozenset[str]
     max_limit: int
     guest_user_type: str = DEFAULT_GUEST_USER_TYPE
     did_field: str = DEFAULT_DID_FIELD
+    # None: no search by pass (v2).
+    pass_search: PassSettings | None = None
 
 
 class DirectoryModule:
     def __init__(self, config: DirectoryConfig, api: ModuleApi) -> None:
+        by_pass = config.pass_search
+        if (
+            by_pass is not None
+            and not api._hs.config.userdirectory.user_directory_search_enabled
+        ):
+            raise ConfigError(
+                "pass needs the user directory, which is off (user_directory.enabled)"
+            )
         # An admitted service is a local account (it signs in here); a foreign or
         # misspelt domain would never match and only hide the mistake.
         for service in sorted(config.admitted_services):
@@ -105,13 +188,24 @@ class DirectoryModule:
                 raise ConfigError(
                     f"admitted_services entry {service!r} is not a user of this homeserver"
                 )
-        api.register_web_resource(SEARCH_PATH, _SearchResource(config, api))
-        logger.info(
-            "directory search registered at %s for %d admitted service account(s), max_limit=%d",
-            SEARCH_PATH,
-            len(config.admitted_services),
-            config.max_limit,
-        )
+        if config.admitted_services:
+            api.register_web_resource(SEARCH_PATH, _SearchResource(config, api))
+            logger.info(
+                "directory search registered at %s for %d admitted service account(s), max_limit=%d",
+                SEARCH_PATH,
+                len(config.admitted_services),
+                config.max_limit,
+            )
+        if by_pass is not None:
+            api.register_web_resource(
+                pass_search.SEARCH_PATH,
+                PassSearchResource(
+                    by_pass, config.guest_user_type, config.did_field, api
+                ),
+            )
+            logger.info(
+                "directory search by pass registered at %s", pass_search.SEARCH_PATH
+            )
 
     @staticmethod
     def parse_config(config: dict[str, Any]) -> DirectoryConfig:
@@ -119,8 +213,12 @@ class DirectoryModule:
         if unknown:
             raise ConfigError(f"unknown directory module setting(s): {', '.join(unknown)}")
 
+        by_pass = _parse_pass(config["pass"]) if "pass" in config else None
+
         services = config.get("admitted_services")
-        if not isinstance(services, list) or not services:
+        if by_pass is not None and "admitted_services" not in config:
+            services = []
+        elif not isinstance(services, list) or not services:
             raise ConfigError("admitted_services must be a non-empty list of Matrix user IDs")
         for entry in services:
             if not _is_mxid(entry):
@@ -145,7 +243,9 @@ class DirectoryModule:
                 "characters from a-z0-9_.-"
             )
 
-        return DirectoryConfig(frozenset(services), max_limit, guest_user_type, did_field)
+        return DirectoryConfig(
+            frozenset(services), max_limit, guest_user_type, did_field, by_pass
+        )
 
 
 class _SearchResource(DirectServeJsonResource):
