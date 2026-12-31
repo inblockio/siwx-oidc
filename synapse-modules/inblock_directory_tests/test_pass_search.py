@@ -236,7 +236,7 @@ class PassSearchTestCase(unittest.HomeserverTestCase):
         )
         # The account of the pass, and no other, is asked about.
         self.assertEqual(
-            found.await_args.args[1:], (ALICE, "test", "io.inblock.guest")
+            found.await_args.args[1:], (ALICE, "io.inblock.guest")
         )
         # A local contact without the field has none in its row.
         self.assertEqual(
@@ -286,7 +286,7 @@ class PassSearchTestCase(unittest.HomeserverTestCase):
             self.search("bea").json_body["results"],
             [{"user_id": bea, "display_name": "Bea Beta", "did_field": "value"}],
         )
-        self.assertEqual(found.await_args.args[3], "org.example.guest")
+        self.assertEqual(found.await_args.args[2], "org.example.guest")
 
     # ------------------------------------------------------------------ refusals
 

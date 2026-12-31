@@ -8,8 +8,8 @@
 # Contract: docs/directory-search.md. The pass is checked in pass_check.py, the contacts
 # are read in contacts.py.
 #
-# Public ModuleApi calls used: http_client, is_mine, server_name,
-# run_as_background_process, delayed_background_call, looping_background_call.
+# Public ModuleApi calls used: http_client, is_mine, run_as_background_process,
+# delayed_background_call, looping_background_call.
 # Synapse-internal calls (they can change in any release, the tests cover them):
 # `api._hs` and from it get_clock() and get_datastores().main (for Ratelimiter and
 # get_profile_field()), Ratelimiter, RatelimitSettings, StoreError,
@@ -176,7 +176,7 @@ class PassSearchResource(DirectServeJsonResource):
 
         try:
             contacts = await find_contacts(
-                self._api, asker.account, self._api.server_name, self._guest_user_type
+                self._api, asker.account, self._guest_user_type
             )
         except AccountRefused:
             logger.info("directory v2 refused: account")

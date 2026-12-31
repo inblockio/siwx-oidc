@@ -235,12 +235,14 @@ A person is found when all of this holds at the moment of the search:
   sees it (not open to everybody to join, and its history not readable by everybody);
 - **both have sent a message** in that room. A message is `m.room.message`, or anything sent
   encrypted (`m.room.encrypted`; the server cannot see what is inside). Joins, name changes
-  and unencrypted reactions, stickers or polls do not count. A deleted (redacted) message
-  still counts; a message that message retention has removed does not;
+  and unencrypted reactions, stickers or polls do not count, nor does a state event of one of
+  those two types. A deleted (redacted) message still counts; a message that the server has
+  removed (message retention, history purge) does not;
 - the person's account, if it is on this server, is not deactivated, locked or suspended.
 
-Public rooms never make a contact. Leaving a room ends the contact at once; a new room can
-take a moment to show, until Synapse's user directory has seen it.
+Public rooms never make a contact. Leaving a room ends the contact at once. A new room can
+take a moment to show, until Synapse's user directory has seen it, and a room that has just
+become public can count until Synapse's own updater has caught up.
 
 A name is matched by the beginnings of its words: every word of `term` must begin a word of
 the name, without regard to case. Accents are kept (`e` does not find `é`), and characters
