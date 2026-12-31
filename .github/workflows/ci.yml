@@ -134,7 +134,8 @@ jobs:
   # up per request, so only these tests show that a Synapse version still works with it.
   #
   # The cache holds the Synapse checkout and its virtualenv with the built Rust extension,
-  # keyed by the tag, the Python patch version and run-tests.sh (exact match only), and pip's
+  # keyed by the tag, the Python patch version, run-tests.sh and joserfc-version (exact match
+  # only), and pip's
   # wheels. Nothing in either is a secret; run-tests.sh re-checks that the checkout is exactly
   # the tag it wants.
   directory-module-tests:
@@ -144,6 +145,16 @@ jobs:
     env:
       # The workflow's -Dwarnings is for this repository's Rust, not for Synapse's extension.
       RUSTFLAGS: ""
+    # Postgres for `run-tests.sh --postgres`. Throwaway, CI-only credentials (no secret).
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,7 +180,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/siwx-directory-tests
-          key: directory-tests-${{ runner.os }}-${{ steps.tag.outputs.tag }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('synapse-modules/run-tests.sh') }}
+          key: directory-tests-${{ runner.os }}-${{ steps.tag.outputs.tag }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('synapse-modules/run-tests.sh', 'synapse-modules/joserfc-version') }}
 
       - name: Cache pip wheels
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -180,6 +191,14 @@ jobs:
 
       - name: Run the module tests against Synapse ${{ steps.tag.outputs.tag }}
         run: synapse-modules/run-tests.sh
+
+      - name: Run them again on PostgreSQL
+        env:
+          SYNAPSE_POSTGRES_HOST: 127.0.0.1
+          SYNAPSE_POSTGRES_PORT: '5432'
+          SYNAPSE_POSTGRES_USER: postgres
+          SYNAPSE_POSTGRES_PASSWORD: ci-only
+        run: synapse-modules/run-tests.sh --postgres
 
   # ---------------------------------------------------------------------------
   # The container image, built and never pushed, so a pull request meets every
