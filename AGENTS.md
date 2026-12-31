@@ -79,7 +79,8 @@ stack, Playwright suites, Element Web suites), `js/ui/` (Svelte login page, buil
 `static/build`), `static/` (served pages and assets), `docs/api/` (OpenAPI document),
 `docs/audits/` and `docs/design/` (evidence and design records), `security/` plus
 `.cargo/audit.toml` (advisory exceptions, VEX), `scripts/` (live checks against a deployment),
-`skills/` (agent skills).
+`skills/` (agent skills), `synapse-modules/` (the Synapse module `inblock_directory`, the server
+side of the directory, and its tests; [docs/directory-search.md](docs/directory-search.md)).
 
 ## Architecture in brief
 
@@ -101,6 +102,7 @@ docker run -d --rm --name siwx-redis -p 6379:6379 redis:7-alpine   # Redis on lo
 cargo test --workspace                        # unit tests + non-ignored tests/; many need Redis
 cargo run                                     # the server (needs Redis; see below)
 cargo run -p siwx-oidc-auth -- --help         # the headless client
+synapse-modules/run-tests.sh                  # the Synapse module, in Synapse's own test framework
 ```
 
 - **Most `tests/*.rs` tests are `#[ignore]`d.** They need a running siwx-oidc (and most a Synapse
@@ -200,7 +202,8 @@ cargo run -p siwx-oidc-auth -- --help         # the headless client
   (`scripts/third-party-notices.sh`, `js/ui/third-party-licenses.js`, the Alpine license
   check); job `rust-e2e-mock` runs the promotable mock-stack suites (plus a generic-mode
   server for `e2e_backchannel_logout`); job `browser-e2e` runs
-  `e2e/browser`. Actions are pinned by commit SHA.
+  `e2e/browser`; job `directory-module-tests` runs `synapse-modules/run-tests.sh`. Actions are
+  pinned by commit SHA.
 
 **Route documentation is enforced.** `tests/openapi_covers_every_route.rs`
 (`every_route_is_described_in_the_openapi_document`) parses the router in `axum_lib.rs` and

@@ -8,3 +8,4 @@
 # maintainer-local material, never published
 /internal/
 /CLAUDE.local.md
+__pycache__/

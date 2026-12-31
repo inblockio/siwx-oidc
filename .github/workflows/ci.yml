@@ -128,6 +128,59 @@ jobs:
           path: ${{ runner.temp }}/owned-markers.log
           retention-days: 1
 
+  # The Synapse module in synapse-modules/ (docs/directory-search.md), tested in Synapse's own
+  # test framework at the version in synapse-modules/synapse-version. A job of its own, so that
+  # a red module test shows by itself. The module calls Synapse internals, some of them looked
+  # up per request, so only these tests show that a Synapse version still works with it.
+  #
+  # The cache holds the Synapse checkout and its virtualenv with the built Rust extension,
+  # keyed by the tag, the Python patch version and run-tests.sh (exact match only), and pip's
+  # wheels. Nothing in either is a secret; run-tests.sh re-checks that the checkout is exactly
+  # the tag it wants.
+  directory-module-tests:
+    name: inblock_directory tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The workflow's -Dwarnings is for this repository's Rust, not for Synapse's extension.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # On disk, never /tmp (run-tests.sh refuses it). Set before the cache step, which
+      # restores to the same directory.
+      - name: Where the Synapse checkout and virtualenv live
+        run: echo "SIWX_DIRECTORY_TESTS_DIR=$HOME/.cache/siwx-directory-tests" >> "$GITHUB_ENV"
+
+      # The Synapse image runs Python 3.13 and run-tests.sh builds a 3.13 virtualenv.
+      - name: Python 3.13
+        id: python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Synapse tag
+        id: tag
+        run: echo "tag=$(synapse-modules/run-tests.sh --print-tag)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the Synapse checkout and virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/siwx-directory-tests
+          key: directory-tests-${{ runner.os }}-${{ steps.tag.outputs.tag }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('synapse-modules/run-tests.sh') }}
+
+      - name: Cache pip wheels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: directory-tests-pip-${{ runner.os }}-${{ steps.tag.outputs.tag }}
+          restore-keys: directory-tests-pip-${{ runner.os }}-
+
+      - name: Run the module tests against Synapse ${{ steps.tag.outputs.tag }}
+        run: synapse-modules/run-tests.sh
+
   # ---------------------------------------------------------------------------
   # The container image, built and never pushed, so a pull request meets every
   # gate the Dockerfile holds before docker.yml publishes from main: the Rust
