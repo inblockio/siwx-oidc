@@ -449,7 +449,7 @@ the next section.
 
 | Key | Environment | Default | Meaning |
 |---|---|---|---|
-| `resources` | `SIWXOIDC_RESOURCES__<name>` | none | Map of a name of your choosing to a JSON resource entry `{"uri": …, "scopes": […]}`: a resource server (an MCP server) this provider issues access tokens for. |
+| `resources` | `SIWXOIDC_RESOURCES__<name>` | none | Map of a name of your choosing to a JSON resource entry `{"uri": …, "scopes": […]}`, optionally with `apps`, `account` and `sentence`: a resource server (an MCP server) this provider issues access tokens for. |
 
 A resource is a server that accepts this provider's access tokens and verifies them itself,
 such as an MCP server under the MCP authorization specification (2026-07-28). Its `uri` is its
@@ -462,6 +462,28 @@ characters (RFC 6749 section 3.3). Start-up refuses an entry that is not of that
 scope or one twice, names a `uri` another entry names, or lists a scope that belongs to this
 provider or the homeserver (`openid`, `profile`, `offline_access`, `urn:matrix:*`, `urn:synapse:*`);
 each refusal names the entry and the rule, never the value.
+
+Three optional members make a resource stricter. An entry without them behaves as described
+below, for every registered client.
+
+| Member | Value | Effect |
+|---|---|---|
+| `apps` | a list of client ids, each one in `default_clients` | Only these clients may ask for the resource. Every other one is refused: at `/authorize` with `unauthorized_client`, at the code exchange with `invalid_target`, at a renewal with `unauthorized_client`. |
+| `account` | `"existing"` (the only value) | A key without a chat account is refused at `/sign_in` with `no_account`, and no account is made. Nothing is written at the homeserver, and the token names the account in `matrix_account` (`@localpart:server`). A homeserver that cannot answer is `temporarily_unavailable`, never `no_account`. |
+| `sentence` | 1 to 300 characters, no control characters | What the person says yes to on the sign-in page; `{app}` is replaced by the client's registered name (`GET /sign_in/request`). `/sign_in` issues a code only for a session the page was told it, else `temporarily_unavailable`. |
+
+Start-up also refuses:
+
+- `apps` that is empty, holds an empty or repeated id, or names an id that is not in `default_clients`;
+- another value of `account`;
+- `account: "existing"` without `apps` or without `sentence`;
+- `account: "existing"` without `synapse_endpoint`, `mas_shared_secret` or `matrix_server_name`;
+- a `sentence` without `apps` (any client that registers itself would choose the name in `{app}`);
+- an empty `sentence`, one over 300 characters or one with a control character.
+
+A build before this one refuses to start with these members in the file. For a way back, take the
+resource out of the settings first (its renewals stop at once), then start the older program. The
+client entries can stay.
 
 A request that names a configured resource in `resource`, at `/authorize` and again at `/token`,
 is bound to it for its whole flow, whatever the client's class:
@@ -491,10 +513,16 @@ is bound to it for its whole flow, whatever the client's class:
 - A `resource` at `/token` must be the one the code's request named (absent, that one is issued
   for); another, one for a code that named none, or one removed from the configuration since the
   sign-in is `invalid_target`. The grant records its resource, so a rotation keeps it.
+- Every renewal is judged by the settings as they are then, before the refresh token is rotated:
+  a resource that is no longer configured is `invalid_target`, a client its `apps` no longer names
+  is `unauthorized_client`. The refresh token stays as it is and works again when the entry is back.
+- Errors that go back to the client for such a request are in the fragment for
+  `response_mode=fragment`, else in the query.
 
 Discovery lists every configured resource's scopes in `scopes_supported`. Changing or removing an
-entry does not end the grants already issued for it; a removed resource's refresh tokens keep
-rotating until they expire or are revoked, and their JWTs keep naming the old URI. The signer
+entry does not end the grants already issued for it, but a removed resource's refresh tokens are
+refused (`invalid_target`) for as long as it is out of the settings; a JWT already issued stays
+valid until its `exp`. The signer
 (`signing_backend = socket`) signs access tokens under their own purpose, `access_token`, and
 counts them in its `access_tokens` column.
 
@@ -506,6 +534,14 @@ mcp = '{"uri":"https://mcp.example.org/mcp","scopes":["aqua:read","aqua:write"]}
 An MCP client then sends `resource=https://mcp.example.org/mcp` and `scope=aqua:read aqua:write
 offline_access`, and the MCP server, which publishes this provider as its authorization server,
 validates `aud` against its own URI.
+
+A resource for one named client and existing accounts only (`my-app` is a key of
+`default_clients`):
+
+```toml
+[default.resources]
+notes = '{"uri":"https://notes.example.org/mcp","scopes":["notes:read"],"apps":["my-app"],"account":"existing","sentence":"Let {app} read your notes?"}'
+```
 
 ### Changes that end a generic client's sessions
 

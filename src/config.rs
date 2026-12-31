@@ -316,6 +316,9 @@ pub struct Config {
     /// homeserver (`openid`, `profile`, `offline_access`, `urn:matrix:*`, `urn:synapse:*`).
     /// A request that names one of these resources is granted its scopes only and gets
     /// RFC 9068 JWT access tokens with the URI as `aud` (`resource`, `access_token`).
+    /// Optional members: `apps` (the only client ids, each in `default_clients`, that may
+    /// ask for it), `account: "existing"` (no account is made for it, and its tokens name
+    /// the chat account) and `sentence` (what the person says yes to on the sign-in page).
     /// Env: `SIWXOIDC_RESOURCES__<name>`
     pub resources: HashMap<String, String>,
     pub require_secret: bool,

@@ -473,6 +473,23 @@ async fn authorize(
     Ok((headers, Redirect::to(&url)))
 }
 
+async fn no_cache(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
+/// `GET /sign_in/request` ([`oidc::sign_in_request`]).
+async fn sign_in_request(
+    State(state): State<AppState>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
+) -> Result<(HeaderMap, Json<oidc::SignInRequestInfo>), CustomError> {
+    let cookies = cookies.map(|TypedHeader(c)| c);
+    oidc::sign_in_request(cookies.as_ref(), &state.redis_client, &state.config).await
+}
+
 /// `GET /sign_in`. The code is issued for the request `/authorize` bound to the
 /// session, never from the query. The query (the authorization parameters the login
 /// page repeats on its link) is read only when the login session is gone, to send the
@@ -1938,6 +1955,15 @@ pub async fn main() {
     // entry must parse and be canonical before anything is served.
     let resources = siwx_oidc::resource::Registry::parse(&config.resources)
         .unwrap_or_else(|e| panic!("FATAL: {e}"));
+    let chat_server = config.synapse_endpoint.is_some()
+        && config.mas_shared_secret.is_some()
+        && config
+            .matrix_server_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty());
+    resources
+        .check_deployment(&config.default_clients, chat_server)
+        .unwrap_or_else(|e| panic!("FATAL: {e}"));
     if !resources.is_empty() {
         info!(
             scopes = %resources.scopes().join(" "),
@@ -2244,7 +2270,13 @@ pub async fn main() {
     );
 
     let app = Router::new()
-        .nest_service("/build", ServeDir::new("./static/build"))
+        // `no-cache`: a browser revalidates the page's bundle before it runs it.
+        .nest_service(
+            "/build",
+            Router::<()>::new()
+                .fallback_service(ServeDir::new("./static/build"))
+                .layer(axum::middleware::map_response(no_cache)),
+        )
         .nest_service("/legal", ServeDir::new("./static/legal"))
         .nest_service("/img", ServeDir::new("./static/img"))
         .route_service("/", ServeFile::new("./static/index.html"))
@@ -2261,6 +2293,7 @@ pub async fn main() {
             get(clientinfo).delete(client_delete).post(client_update),
         )
         .route(oidc::SIGNIN_PATH, get(sign_in))
+        .route("/sign_in/request", get(sign_in_request))
         .route(
             oidc::END_SESSION_PATH,
             get(end_session_get).post(end_session_post),
