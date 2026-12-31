@@ -12,7 +12,7 @@ from synapse.metrics.background_process_metrics import run_as_background_process
 from inblock_directory.pass_check import (
     Asker,
     KeyCache,
-    KeysNeverRead,
+    KeysNotCurrent,
     PassChecker,
     PassConfig,
     PassRefused,
@@ -104,6 +104,17 @@ class PassCheckTestCase(unittest.TestCase):
         self.assertNotIn("eyJ", reason)
         self.assertLess(len(reason), 40)
         return reason
+
+    def try_later(self, token=None):
+        """The check answers "try again later"; gives the seconds it names."""
+        token = sign(self.key) if token is None else token
+        failure = self.failureResultOf(self.start(bearer(token)), KeysNotCurrent)
+        self.assertIsInstance(failure.value.retry_after, int)
+        return failure.value.retry_after
+
+    def now_claims(self):
+        now = int(self.clock.time())
+        return claims(iat=now, exp=now + 300)
 
     def refused_claims(self, **overrides):
         self.refused(sign(self.key, claims(**overrides)))
@@ -276,6 +287,14 @@ class PassCheckTestCase(unittest.TestCase):
         self.refused_claims(matrix_account=ABSENT, sub=ACCOUNT)
         self.assertEqual(self.asked_is_mine, [])
 
+    def test_a_pass_that_lives_too_long(self):
+        self.refused_claims(exp=NOW + 601)
+        self.assertEqual(self.refused(sign(self.key, claims(exp=NOW + 601))), "lifetime")
+        self.refused_claims(iat=NOW - 500, exp=NOW + 101)
+        self.assertEqual(self.published.calls, 0)
+        self.passes(sign(self.key, claims(exp=NOW + 600)))
+        self.passes(sign(self.key, claims(iat=NOW - 500, exp=NOW + 100)))
+
     def test_client_id(self):
         self.passes(sign(self.key, claims(client_id="a" * 255)))
         for client_id in (ABSENT, "", None, 7, ["a"], "a" * 256):
@@ -308,39 +327,72 @@ class PassCheckTestCase(unittest.TestCase):
     def test_unknown_kid_one_look_then_the_pause(self):
         self.passes()
         new = make_key("k2")
-        self.published.answer = published(self.key, new)
+        self.published.answer = published(new)
 
-        # Within the pause after a successful look nobody can drive another one.
+        # Within the pause after a look nobody can drive another one, and a key id we do not
+        # hold cannot be judged: try again when the pause is over.
         self.reactor.advance(29)
         for _ in range(3):
-            self.refused(sign(new))
+            self.assertEqual(self.try_later(sign(new)), 1)
         self.assertEqual(self.published.calls, 1)
 
         self.reactor.advance(1)
         self.passes(sign(new))
         self.assertEqual(self.published.calls, 2)
 
+        # A look made for this request succeeded and the key id is not in the set: refused.
         self.reactor.advance(30)
         self.refused(sign(make_key("invented")))
-        self.refused(sign(make_key("invented-2")))
+        self.assertEqual(self.try_later(sign(make_key("invented-2"))), 30)
         self.assertEqual(self.published.calls, 3)
 
-    def test_failed_look_keeps_the_pause(self):
+    def test_unknown_kid_while_the_pause_of_a_successful_look_holds(self):
+        self.passes()
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 30)
+        self.reactor.advance(12.5)
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 18)
+        self.reactor.advance(17.4)
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 1)
+        # Known key ids are not touched by any of this.
+        self.passes()
+        self.assertEqual(self.published.calls, 1)
+
+    def test_unknown_kid_after_a_failed_look(self):
         self.passes()
         self.published.error = RuntimeError("down")
         self.reactor.advance(30)
-        self.refused(sign(make_key("invented")))
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 5)
         self.assertEqual(self.published.calls, 2)
 
         self.reactor.advance(4)
         for _ in range(3):
-            self.refused(sign(make_key("invented")))
+            self.assertEqual(self.try_later(sign(make_key("invented"))), 1)
         self.assertEqual(self.published.calls, 2)
         # The keys read before stay.
         self.passes()
 
         self.reactor.advance(1)
-        self.refused(sign(make_key("invented")))
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 5)
+        self.assertEqual(self.published.calls, 3)
+
+    def test_unknown_kid_of_those_who_joined_a_look(self):
+        self.passes()
+        self.reactor.advance(30)
+        for error, expected in ((None, PassRefused), (RuntimeError("down"), KeysNotCurrent)):
+            self.published.hold = True
+            checks = [
+                self.start(bearer(sign(make_key("invented-%d" % i)))) for i in range(3)
+            ]
+            for check in checks:
+                self.assertNoResult(check)
+            if error is None:
+                self.published.release()
+            else:
+                waiting, self.published.waiting = self.published.waiting, []
+                waiting[0].errback(error)
+            for check in checks:
+                self.failureResultOf(check, expected)
+            self.reactor.advance(30)
         self.assertEqual(self.published.calls, 3)
 
     def test_no_key_ever_read(self):
@@ -350,17 +402,66 @@ class PassCheckTestCase(unittest.TestCase):
         self.refused(sign(self.key, claims(aud="x")))
         self.assertEqual(self.published.calls, 0)
 
-        self.failureResultOf(self.start(bearer(sign(self.key))), KeysNeverRead)
-        self.failureResultOf(
-            self.start(bearer(sign(make_key("invented")))), KeysNeverRead
-        )
+        self.assertEqual(self.try_later(), 5)
+        self.assertEqual(self.try_later(sign(make_key("invented"))), 5)
         self.assertEqual(self.published.calls, 1)
-        self.assertFalse(self.keys.ever_read)
 
         self.published.error = None
         self.reactor.advance(5)
         self.passes()
-        self.assertTrue(self.keys.ever_read)
+
+    def test_a_kept_key_gets_too_old(self):
+        self.passes()
+        self.published.error = RuntimeError("down")
+
+        self.reactor.advance(15 * 60)
+        self.passes(sign(self.key, self.now_claims()))
+        self.assertEqual(self.published.calls, 1)
+
+        self.reactor.advance(60)
+        token = sign(self.key, self.now_claims())
+        self.assertEqual(self.try_later(token), 5)
+        self.assertEqual(self.published.calls, 2)
+        self.reactor.advance(2)
+        self.assertEqual(self.try_later(token), 3)
+        self.assertEqual(self.published.calls, 2)
+
+        self.published.error = None
+        self.reactor.advance(3)
+        self.passes(token)
+        self.assertEqual(self.published.calls, 3)
+        self.passes(token)
+        self.assertEqual(self.published.calls, 3)
+
+    def test_an_old_key_waits_for_the_look(self):
+        self.passes()
+        self.reactor.advance(16 * 60)
+        self.published.hold = True
+        token = sign(self.key, self.now_claims())
+        first, second = self.start(bearer(token)), self.start(bearer(token))
+        self.assertNoResult(first)
+        self.assertNoResult(second)
+        self.published.release()
+        self.assertEqual(self.successResultOf(first).account, ACCOUNT)
+        self.assertEqual(self.successResultOf(second).account, ACCOUNT)
+        self.assertEqual(self.published.calls, 2)
+
+    def test_only_the_first_key_of_the_set_counts(self):
+        second = make_key("k2")
+        self.published.answer = published(self.key, second)
+        self.refused(sign(second))
+        self.passes()
+        self.assertEqual(self.published.calls, 1)
+
+    def test_the_first_key_changes(self):
+        self.passes()
+        new = make_key("k2")
+        self.published.answer = published(new, self.key)
+        self.reactor.advance(30)
+        self.successResultOf(defer.ensureDeferred(self.keys.look()))
+        self.passes(sign(new))
+        self.reactor.advance(30)
+        self.refused(sign(self.key))
 
     def test_ten_first_checks_wait_for_one_look(self):
         self.published.hold = True
@@ -400,12 +501,12 @@ class PassCheckTestCase(unittest.TestCase):
         self.reactor.advance(9.9)
         self.assertNoResult(check)
         self.reactor.advance(0.2)
-        self.failureResultOf(check, KeysNeverRead)
+        self.failureResultOf(check, KeysNotCurrent)
 
         # The pause counts from the end of the look, then a new look is made.
         self.published.hold = False
         self.reactor.advance(4.9)
-        self.failureResultOf(self.start(bearer(sign(self.key))), KeysNeverRead)
+        self.assertEqual(self.try_later(), 1)
         self.assertEqual(self.published.calls, 1)
         self.reactor.advance(0.2)
         self.passes()
@@ -418,34 +519,48 @@ class PassCheckTestCase(unittest.TestCase):
         self.passes()
         self.reactor.advance(30)
         self.successResultOf(defer.ensureDeferred(self.keys.look()))
+        self.reactor.advance(30)
         self.refused(sign(self.key))
 
     def test_an_unreadable_answer_changes_nothing(self):
         self.passes()
-        for answer in ([], {}, {"keys": "none"}, None):
+        for answer in ([], {}, {"keys": "none"}, None, {"keys": []}):
             self.published.answer = answer
             self.reactor.advance(30)
             self.successResultOf(defer.ensureDeferred(self.keys.look()))
             self.passes()
-        self.assertEqual(self.published.calls, 5)
+            # It counts as a failed look: the short pause.
+            self.assertEqual(self.try_later(sign(make_key("invented"))), 5)
+        self.assertEqual(self.published.calls, 6)
 
-    def test_unusable_entries_are_left_out(self):
+    def test_a_first_entry_that_is_not_usable_is_a_failed_look(self):
         good = self.key.as_dict(private=False)
-        self.published.answer = {
-            "keys": [
-                7,
-                {"kty": "oct", "kid": "s", "k": "c2VjcmV0"},
-                {**good, "kid": 7},
-                {**good, "kid": "broken", "x": "AA"},
-                good,
-            ]
-        }
+        unusable = (
+            7,
+            {"kty": "oct", "kid": "s", "k": "c2VjcmV0"},
+            {**good, "crv": "P-384"},
+            {**good, "kid": 7},
+            {**good, "kid": ""},
+            {**good, "kid": "broken", "x": "AA"},
+        )
+        for entry in unusable:
+            self.published.answer = {"keys": [entry, good]}
+            self.assertEqual(self.try_later(), 5)
+            self.reactor.advance(5)
+        self.assertEqual(self.published.calls, len(unusable))
+
+        self.published.answer = {"keys": [good, 7]}
+        self.passes()
+        # Once a key is kept, such an answer leaves it in place.
+        self.published.answer = {"keys": [unusable[0], good]}
+        self.reactor.advance(30)
+        self.successResultOf(defer.ensureDeferred(self.keys.look()))
         self.passes()
 
     def test_the_log_of_a_failed_look(self):
         self.published.error = RuntimeError("text that stays out of the log")
         with self.assertLogs("inblock_directory.pass_check", level="DEBUG") as logs:
-            self.failureResultOf(self.start(bearer(sign(self.key))), KeysNeverRead)
+            self.failureResultOf(self.start(bearer(sign(self.key))), KeysNotCurrent)
         out = "\n".join(logs.output)
         self.assertIn("RuntimeError", out)
         self.assertNotIn("stays out", out)
