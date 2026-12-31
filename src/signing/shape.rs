@@ -488,6 +488,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_access_token_may_name_the_chat_account_but_never_as_mxid() {
+        let (h, mut p) = access_token();
+        p["matrix_account"] = json!("@abc:example.org");
+        assert_eq!(verdict(Purpose::AccessToken, &h, &p), Ok(()));
+        p["mxid"] = json!("@abc:example.org");
+        assert_eq!(
+            verdict(Purpose::AccessToken, &h, &p),
+            Err(ShapeError::Forbidden)
+        );
+    }
+
     /// An access token names its resource, client, scope and id, carries its
     /// times, and none of an ID token's session members.
     #[test]

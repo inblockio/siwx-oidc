@@ -34,7 +34,30 @@ pub struct Resource {
     /// The scopes the resource understands, each one word (RFC 6749 section
     /// 3.3), in the configured order.
     pub scopes: Vec<String>,
+    /// The entry's name in `resources`, for a refusal at start-up.
+    pub name: String,
+    /// The only client ids that may ask for this receiver; `None`: every
+    /// registered client may.
+    pub apps: Option<Vec<String>>,
+    /// `account: "existing"`: a key without a chat account is refused, none is
+    /// made, and the token names the account.
+    pub existing_only: bool,
+    /// What the person says yes to; `{app}` stands for the client's name. With
+    /// one, a code is issued only for a session the sign-in page was told it.
+    pub sentence: Option<String>,
 }
+
+impl Resource {
+    /// Whether `client_id` may ask for this receiver.
+    pub fn allows(&self, client_id: &str) -> bool {
+        self.apps
+            .as_ref()
+            .is_none_or(|apps| apps.iter().any(|app| app == client_id))
+    }
+}
+
+/// The longest `sentence`, in characters.
+const MAX_SENTENCE_CHARS: usize = 300;
 
 /// The JSON form of a `resources` entry.
 #[derive(Deserialize)]
@@ -42,6 +65,9 @@ pub struct Resource {
 struct Entry {
     uri: String,
     scopes: Vec<String>,
+    apps: Option<Vec<String>>,
+    account: Option<String>,
+    sentence: Option<String>,
 }
 
 /// The configured resources, validated at start-up.
@@ -128,8 +154,9 @@ impl Registry {
                 Ok(entry) => entry,
                 Err(_) => {
                     return refuse(
-                        "not a valid resource entry: a JSON object with `uri` (a string) and \
-                         `scopes` (an array of strings), and nothing else",
+                        "not a valid resource entry: a JSON object with `uri` (a string), \
+                         `scopes` (an array of strings), optionally `apps` (an array of \
+                         strings), `account` and `sentence` (strings), and nothing else",
                     )
                 }
             };
@@ -161,12 +188,85 @@ impl Registry {
                     return refuse("`scopes` lists a scope twice");
                 }
             }
+            if let Some(apps) = &entry.apps {
+                if apps.is_empty() {
+                    return refuse("`apps` must name at least one client, or be left out");
+                }
+                if apps.iter().any(String::is_empty) {
+                    return refuse("`apps` holds an empty client id");
+                }
+                if apps
+                    .iter()
+                    .any(|app| apps.iter().filter(|a| *a == app).count() > 1)
+                {
+                    return refuse("`apps` names a client twice");
+                }
+            }
+            let existing_only = match entry.account.as_deref() {
+                None => false,
+                Some("existing") => true,
+                Some(_) => return refuse("`account` can only be \"existing\", or be left out"),
+            };
+            if let Some(sentence) = &entry.sentence {
+                if sentence.is_empty()
+                    || sentence.chars().count() > MAX_SENTENCE_CHARS
+                    || sentence.chars().any(char::is_control)
+                {
+                    return refuse(
+                        "`sentence` must be 1 to 300 characters without control characters",
+                    );
+                }
+            }
+            if existing_only && entry.apps.is_none() {
+                return refuse("`account: \"existing\"` needs `apps`");
+            }
+            if existing_only && entry.sentence.is_none() {
+                return refuse("`account: \"existing\"` needs `sentence`");
+            }
+            // Without `apps` any client that registers itself would choose the name
+            // that fills `{app}`.
+            if entry.sentence.is_some() && entry.apps.is_none() {
+                return refuse("`sentence` needs `apps`");
+            }
             resources.push(Resource {
                 uri: entry.uri,
                 scopes: entry.scopes,
+                name: name.clone(),
+                apps: entry.apps,
+                existing_only,
+                sentence: entry.sentence,
             });
         }
         Ok(Registry { resources })
+    }
+
+    /// The rules that need the rest of the configuration, checked at start-up:
+    /// every id in `apps` is one of `default_clients`, and `account: "existing"`
+    /// has a homeserver to ask (`chat_server`: `synapse_endpoint`,
+    /// `mas_shared_secret` and `matrix_server_name` are all set).
+    pub fn check_deployment(
+        &self,
+        default_clients: &HashMap<String, String>,
+        chat_server: bool,
+    ) -> Result<(), String> {
+        for resource in &self.resources {
+            let refuse = |rule: &str| Err(format!("resources.{}: {rule}", resource.name));
+            if resource
+                .apps
+                .iter()
+                .flatten()
+                .any(|app| !default_clients.contains_key(app))
+            {
+                return refuse("`apps` names a client id that is not in `default_clients`");
+            }
+            if resource.existing_only && !chat_server {
+                return refuse(
+                    "`account: \"existing\"` needs `synapse_endpoint`, `mas_shared_secret` and \
+                     `matrix_server_name`",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Whether any resource is configured.
@@ -402,5 +502,79 @@ mod tests {
         assert!(registry
             .grant("https://other.example.org", "aqua:read", true)
             .is_none());
+    }
+
+    const APP_ENTRY_CLIENT: &str = "app-1";
+
+    fn checked(entry: &str, chat_server: bool) -> Result<Registry, String> {
+        let entries = HashMap::from([("mcp".to_string(), entry.to_string())]);
+        let clients = HashMap::from([(APP_ENTRY_CLIENT.to_string(), "{}".to_string())]);
+        let registry = Registry::parse(&entries)?;
+        registry.check_deployment(&clients, chat_server)?;
+        Ok(registry)
+    }
+
+    fn receiver(members: &str) -> String {
+        format!(r#"{{"uri":"https://a.example.org/mcp","scopes":["x"]{members}}}"#)
+    }
+
+    #[test]
+    fn the_receiver_members_parse_and_an_entry_without_them_is_as_before() {
+        let plain = checked(&receiver(""), false).unwrap();
+        let plain = plain.find("https://a.example.org/mcp").unwrap();
+        assert_eq!(plain.apps, None);
+        assert!(!plain.existing_only);
+        assert_eq!(plain.sentence, None);
+        assert!(plain.allows("anybody"));
+
+        let full = checked(
+            &receiver(r#","apps":["app-1"],"account":"existing","sentence":"Let {app} in?""#),
+            true,
+        )
+        .unwrap();
+        let full = full.find("https://a.example.org/mcp").unwrap();
+        assert!(full.existing_only);
+        assert_eq!(full.sentence.as_deref(), Some("Let {app} in?"));
+        assert!(full.allows("app-1"));
+        assert!(!full.allows("app-2"));
+    }
+
+    #[test]
+    fn each_receiver_refusal_names_the_entry_and_rule_without_its_value() {
+        let long = format!(r#","sentence":"{}""#, "s".repeat(301));
+        let cases: [(&str, bool, &str); 12] = [
+            (r#","apps":[]"#, true, "`apps` must name at least one"),
+            (r#","apps":[""]"#, true, "empty client id"),
+            (r#","apps":["app-1","app-1"]"#, true, "a client twice"),
+            (r#","apps":["secretvalue"]"#, true, "`default_clients`"),
+            (r#","account":"secretvalue""#, true, "`account`"),
+            (
+                r#","account":"existing","sentence":"ok""#,
+                true,
+                "needs `apps`",
+            ),
+            (
+                r#","account":"existing","apps":["app-1"]"#,
+                true,
+                "needs `sentence`",
+            ),
+            (
+                r#","account":"existing","apps":["app-1"],"sentence":"ok""#,
+                false,
+                "needs `synapse_endpoint`",
+            ),
+            (r#","sentence":"""#, true, "`sentence`"),
+            (r#","sentence":"secretvalue\n""#, true, "`sentence`"),
+            (&long, true, "`sentence`"),
+            (r#","sentence":"ok""#, true, "`sentence` needs `apps`"),
+        ];
+        for (members, chat_server, rule) in cases {
+            let error = checked(&receiver(members), chat_server).expect_err(members);
+            assert!(error.starts_with("resources.mcp: "), "{error}");
+            assert!(error.contains(rule), "{members}: {error}");
+            assert!(!error.contains("secretvalue"), "{error}");
+        }
+        let edge = format!(r#","apps":["app-1"],"sentence":"{}""#, "ä".repeat(300));
+        checked(&receiver(&edge), false).expect("300 characters are allowed");
     }
 }

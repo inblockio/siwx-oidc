@@ -215,7 +215,8 @@ paths:
         - A request that names a `resource` (RFC 8707) is bound to that
           configured resource server for its whole flow, whatever the client's
           class: see the parameter. The sign-in provisions the account and
-          publishes the DID but upserts no Matrix device.
+          publishes the DID but upserts no Matrix device (a resource with
+          `account: "existing"` provisions nothing).
 
         The validated request (client, redirect URI, state, response mode,
         PKCE challenge) is bound to the session; `/sign_in` issues the code for
@@ -230,10 +231,47 @@ paths:
         - { name: code_challenge, in: query, required: true, schema: { type: string } }
         - { name: code_challenge_method, in: query, required: false, schema: { type: string, enum: [S256] } }
         - { name: response_mode, in: query, required: false, schema: { type: string, enum: [query, fragment] } }
-        - { name: resource, in: query, required: false, schema: { type: string, format: uri }, description: "RFC 8707 resource indicator: the exact URI of a configured resource server (`resources`). The request is then bound to it: `openid` is not required, the grant is the requested scopes the resource lists (plus `offline_access` when requested and the client may refresh), and the access tokens are RFC 9068 JWTs with the URI as `aud`. An unconfigured resource is `invalid_target` on the redirect URI; a request that asks for none of the resource's scopes is `invalid_scope`." }
+        - { name: resource, in: query, required: false, schema: { type: string, format: uri }, description: "RFC 8707 resource indicator: the exact URI of a configured resource server (`resources`). The request is then bound to it: `openid` is not required, the grant is the requested scopes the resource lists (plus `offline_access` when requested and the client may refresh), and the access tokens are RFC 9068 JWTs with the URI as `aud`. An unconfigured resource is `invalid_target` on the redirect URI, a client the resource's `apps` does not name is `unauthorized_client`, and a request that asks for none of the resource's scopes is `invalid_scope`; for a request with `resource` these are in the fragment for `response_mode=fragment`." }
       responses:
-        "303": { description: Redirect to the login page, or back to the relying party with an OAuth error (`invalid_target` for a resource this provider issues no tokens for). }
+        "303": { description: "Redirect to the login page, or back to the relying party with an OAuth error (`invalid_target` for a resource this provider issues no tokens for, `unauthorized_client` for a client the resource's `apps` does not name)." }
         "400": { $ref: "#/components/responses/BadRequest" }
+
+  /sign_in/request:
+    get:
+      tags: [Sign-in ceremonies]
+      operationId: signInRequest
+      summary: What the sign-in page is told about the request it completes
+      description: |
+        Reads the login session cookie and answers the app and, for a request
+        bound to a resource (RFC 8707), the resource's `sentence` with `{app}`
+        filled in and its account rule. `app` is the client's registered name,
+        else the host of the request's return address, else the client id. For a resource with a `sentence` the answer also sets the
+        cookie `siwx_told` (`Path=/sign_in`, HttpOnly, SameSite=Strict, Secure
+        on https, the lifetime of the login session), which fits this one
+        session; `/sign_in` issues no code for such a resource without it.
+        Writes nothing.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: The app and, for a request bound to a resource, what the person agrees to.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+            Set-Cookie: { schema: { type: string }, description: "`siwx_told`, only for a resource with a `sentence`." }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [app, receiver]
+                properties:
+                  app: { type: string }
+                  receiver:
+                    type: [object, "null"]
+                    required: [sentence, account]
+                    properties:
+                      sentence: { type: [string, "null"] }
+                      account: { type: [string, "null"], enum: [existing, null] }
+        "400": { description: "`login_session_expired`: no login session (the timed-out page), or the session has no bound request." }
 
   /sign_in:
     get:
@@ -264,6 +302,16 @@ paths:
         `response_mode=fragment`). Otherwise it is the 400 timed-out page.
         Nothing is issued or written.
 
+        For a request bound to a resource with a `sentence`, the `siwx_told`
+        cookie of `GET /sign_in/request` must fit the session: without it the
+        answer is the `temporarily_unavailable` redirect, no code is issued and
+        the session is not spent. For a resource with `account: "existing"` a
+        key without a chat account gets the `no_account` redirect and nothing is
+        made; an account that is there is used and nothing is written at the
+        homeserver; when the homeserver cannot be asked the answer is
+        `temporarily_unavailable`, never `no_account`. These redirects carry the
+        bound `state`, in the fragment for `response_mode=fragment`.
+
         This is also the single point where a Matrix account is provisioned: the
         localpart is resolved (honouring grandfathering), the alias is seeded on
         first sign-in only, the Synapse device is upserted (a new device is
@@ -279,7 +327,7 @@ paths:
       security:
         - sessionCookie: []
       responses:
-        "303": { description: "Redirect to the bound `redirect_uri` with `code` and the bound `state`. When the login session has expired, the `access_denied` redirect described above. With `SIWXOIDC_REFUSE_DELETED_DEVICE_IDS` on, a refusal is also a redirect there, with `error` and the bound `state` (in the fragment for `response_mode=fragment`) and no code: `invalid_scope` when a Matrix-class request proposes a device id this server deleted (never recreated; sign in with a fresh id), `access_denied` for a deactivated or erased account, `temporarily_unavailable` when the deactivation check or the device creation failed." }
+        "303": { description: "Redirect to the bound `redirect_uri` with `code` and the bound `state`. When the login session has expired, the `access_denied` redirect described above. With `SIWXOIDC_REFUSE_DELETED_DEVICE_IDS` on, a refusal is also a redirect there, with `error` and the bound `state` (in the fragment for `response_mode=fragment`) and no code: `invalid_scope` when a Matrix-class request proposes a device id this server deleted (never recreated; sign in with a fresh id), `access_denied` for a deactivated or erased account, `temporarily_unavailable` when the deactivation check or the device creation failed. For a resource, also the `no_account` and `temporarily_unavailable` redirects described above, `invalid_target` for a resource no longer in the settings and `unauthorized_client` for a client its `apps` no longer names, whatever that setting." }
         "400": { description: "The session has no bound request, the CAIP-122 proof is invalid, or a generic-class client's request grants it no `openid`. The login session has expired and the query names no registered client and redirect URI: an HTML page saying the sign-in timed out, which reflects no input." }
         "401": { description: "The account is deactivated (with `SIWXOIDC_REFUSE_DELETED_DEVICE_IDS` off; on, the `access_denied` redirect), or the ceremony did not verify." }
         "503": { description: "The homeserver could not be asked: the deactivation check failed (with `SIWXOIDC_REFUSE_DELETED_DEVICE_IDS` off; on, the `temporarily_unavailable` redirect), or a generic-class sign-in could not confirm the account." }
@@ -342,14 +390,21 @@ paths:
         `offline_access` when requested and the client may refresh; the response
         names it when it differs from the request. The access token is an RFC
         9068 JWT (`typ` `at+jwt`, ES256 under the published key, `iss`, `sub` the
-        DID, `aud` the resource URI, `client_id`, `scope`, `iat`, `exp`, `jti`),
+        DID, `aud` the resource URI, `client_id`, `scope`, `iat`, `exp`, `jti`,
+        and, only for a resource with `account: "existing"`, `matrix_account`,
+        the chat account `@localpart:server`),
         no ID token is issued, and every refresh answers a new JWT for the same
         resource. The JWT is for the resource server, which verifies it offline
         against `/jwk`: introspection and `/userinfo` do not accept it, and
         revoking its grant is not seen by the resource server before the token's
         300 s expire. A `resource` in the token request must be the code's
         (absent, the code's is issued for); another, one for a code that named
-        none, or one the configuration no longer names, is `invalid_target`.
+        none, or one the configuration no longer names, is `invalid_target`, as
+        is a code of a client the resource's `apps` no longer names.
+        A renewal is judged by the settings as they are then, before the refresh
+        token is rotated: a resource no longer configured is `invalid_target`, a
+        client its `apps` no longer names is `unauthorized_client`, and the
+        refresh token stays as it is.
 
         **Client authentication.** `authorization_code` and `refresh_token` are
         bound to the client the code or token was issued to, and share one rule.
@@ -394,6 +449,8 @@ paths:
           description: |
             OAuth error. `authorization_pending` and `slow_down` are the normal
             polling answers on the device-code grant, not failures.
+            `invalid_target` and `unauthorized_client` also answer the renewal of
+            a resource's refresh token the settings no longer allow.
             `invalid_grant` includes a code or refresh token presented by a
             client it was not issued to, and a guest's refresh at or past its
             deadline, while its record is `reaping`, with the guest kill switch

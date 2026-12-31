@@ -54,7 +54,7 @@ everything else exists only in the binary crate.
 | `credential_identity.rs` (lib) | Which identity a stored passkey authenticates: a `webauthn:link/*` entry overrides the derived `did:key`. |
 | `credential_store.rs` (lib) | Optional aqua-auth credential store, dual-write and read-through, enabled by `AQUA_WEBAUTHN_REDIS_URL` (its password may come from the file `AQUA_WEBAUTHN_REDIS_PASSWORD_FILE`: `resolve_url`, under the rules of `redis_password_file`); `did_has_credential_bounded`, the scan-bounded passkey check of the device page. |
 | `credential_migration.rs` (lib) | Additive backfill of passkey credentials into the aqua-auth store. |
-| `resource.rs` (lib) | Resource indicators (RFC 8707): `Registry::parse` (the configured `resources`, validated at start: canonical URI, no reserved scope), `find`, `scopes` (for discovery) and `grant` (what a request bound to a resource is granted: the requested scopes the resource lists, then `offline_access` under the refresh rule). Pure. |
+| `resource.rs` (lib) | Resource indicators (RFC 8707): `Registry::parse` (the configured `resources`, validated at start: canonical URI, no reserved scope), `find`, `scopes` (for discovery) and `grant` (what a request bound to a resource is granted: the requested scopes the resource lists, then `offline_access` under the refresh rule). An entry may also name its `apps`, take `account: "existing"` and carry a `sentence` (`check_deployment` holds the start rules that need the rest of the configuration). Pure. |
 | `access_token.rs` (lib) | RFC 9068 JWT access tokens for a resource: `mint` (header `alg`/`typ: at+jwt`/`kid`, claims `iss`, `sub`, `aud`, `client_id`, `scope`, `iat`, `exp`, `jti` in that order, signed through `ProviderSigner` under `Purpose::AccessToken`). |
 | `client_policy.rs` (lib) | Pure rules for generic-class clients: `grant_for` (the scopes a client is granted), `mailbox_claim` (what userinfo asks: every condition of the mailbox claim) and `mailbox_for` (the one place its value is built), `validate_mail_domain`, `validate_static_client`, and `parse_static_clients`, which start-up runs on `default_clients` before anything is written, and `grant_end` (whether replacing or deleting a static client's stored entry ends its grants, and why). |
 | `db/mod.rs` (lib) | `DBClient` trait, entry types (`CodeEntry`, `SessionEntry` with its bound `AuthorizationRequest`, `ClientEntry` with the digests of its secret and registration access token, its `ClientClass` and scope policy, and `client_entry_without_plaintext`, `DeviceCodeEntry` and the `DeviceCodeRef` naming its layout, `TokenMetadata` with its `TokenKind` and the `GrantKind` of its grant, `grant_kind`, which only `AccessGrant::metadata` sets and which is never stored), `Ceremony`, `OwnSession` (the `siwx_user` and `acct_session` layouts), `legacy_token_kind`, Redis key prefixes and TTLs. |
@@ -693,7 +693,11 @@ doc; read it before changing the code the rule covers.
   `client_id`, `scope` and the store's instants, `aud` the resource; no ID token is issued; every
   refresh and replay mints a new JWT for the grant's resource; the grant's opaque token is never
   handed out, and introspection, `/userinfo` and `/oauth2/revoke` do not take the JWT. A signature
-  that cannot be had unwinds the exchange like an ID token's. Do not add a second grant rule, a
+  that cannot be had unwinds the exchange like an ID token's. A resource's `apps` is checked at
+  `/authorize`, at the exchange and at every renewal (before the rotation, which also refuses a
+  resource no longer configured); `account: "existing"` makes `/sign_in` write nothing at the
+  homeserver and adds `matrix_account` (never `mxid`) to the token; a `sentence` needs the cookie of
+  `GET /sign_in/request` at `/sign_in`. Do not add a second grant rule, a
   normalisation of the URI on one side, or a path that hands out the opaque token of a resource
   grant. Pin: `resource::tests::*`, `access_token::tests::*`,
   `an_access_token_carries_exactly_what_rfc_9068_asks_and_no_session_member`,

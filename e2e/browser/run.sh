@@ -15,6 +15,7 @@ IMG=mcr.microsoft.com/playwright:v1.62.1-noble
 
 exec podman run --rm --network host --userns=keep-id \
   -v "$DIR:/work:z" -w /work \
+  -v "$DIR/../../static/guest/guest-key.js:/static/guest/guest-key.js:ro,z" \
   -e HOME=/tmp \
   -e SIWEOIDC_HOST="${SIWEOIDC_HOST:-$SIWEOIDC_BASE_URL}" \
   -e SYNAPSE_MOCK="${SYNAPSE_MOCK:-http://localhost:${SYNAPSE_MOCK_PORT}}" \

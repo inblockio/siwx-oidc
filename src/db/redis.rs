@@ -674,6 +674,17 @@ impl RedisClient {
         Ok(())
     }
 
+    /// Whether `/sign_in` already used the login session `id`. Sets nothing.
+    pub async fn session_is_signed_in(&self, id: &str) -> Result<bool> {
+        let flag = self
+            .peek(&[
+                &format!("{}/signed_in", legacy_session_key(id)),
+                &format!("{}/signed_in", session_key(id)),
+            ])
+            .await?;
+        Ok(flag.is_some())
+    }
+
     /// Remaining TTL of a key in seconds: `-1` when it has none, `-2` when it is absent.
     pub async fn ttl_raw(&self, key: &str) -> Result<i64> {
         let mut conn = self

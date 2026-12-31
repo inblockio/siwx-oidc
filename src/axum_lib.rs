@@ -473,6 +473,23 @@ async fn authorize(
     Ok((headers, Redirect::to(&url)))
 }
 
+async fn no_cache(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
+/// `GET /sign_in/request` ([`oidc::sign_in_request`]).
+async fn sign_in_request(
+    State(state): State<AppState>,
+    cookies: Option<TypedHeader<headers::Cookie>>,
+) -> Result<(HeaderMap, Json<oidc::SignInRequestInfo>), CustomError> {
+    let cookies = cookies.map(|TypedHeader(c)| c);
+    oidc::sign_in_request(cookies.as_ref(), &state.redis_client, &state.config).await
+}
+
 /// `GET /sign_in`. The code is issued for the request `/authorize` bound to the
 /// session, never from the query. The query (the authorization parameters the login
 /// page repeats on its link) is read only when the login session is gone, to send the
@@ -1051,6 +1068,8 @@ async fn webauthn_authenticate_start(
 ) -> Result<Json<AuthenticateStartResponse>, CustomError> {
     let (cookies, session_id) = login_session(cookies)?;
     let session_id = session_id.as_str();
+    // `/sign_in` prefers a verified DID to a wallet signature.
+    wa::forget_verified_did(&state.redis_client, session_id).await?;
 
     // Escape hatch: `?all=1` OR JSON `{"all": true}` forces usernameless even with
     // a cookie ("use a different passkey").
@@ -1938,6 +1957,15 @@ pub async fn main() {
     // entry must parse and be canonical before anything is served.
     let resources = siwx_oidc::resource::Registry::parse(&config.resources)
         .unwrap_or_else(|e| panic!("FATAL: {e}"));
+    let chat_server = config.synapse_endpoint.is_some()
+        && config.mas_shared_secret.is_some()
+        && config
+            .matrix_server_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty());
+    resources
+        .check_deployment(&config.default_clients, chat_server)
+        .unwrap_or_else(|e| panic!("FATAL: {e}"));
     if !resources.is_empty() {
         info!(
             scopes = %resources.scopes().join(" "),
@@ -2244,7 +2272,13 @@ pub async fn main() {
     );
 
     let app = Router::new()
-        .nest_service("/build", ServeDir::new("./static/build"))
+        // `no-cache`: a browser revalidates the page's bundle before it runs it.
+        .nest_service(
+            "/build",
+            Router::<()>::new()
+                .fallback_service(ServeDir::new("./static/build"))
+                .layer(axum::middleware::map_response(no_cache)),
+        )
         .nest_service("/legal", ServeDir::new("./static/legal"))
         .nest_service("/img", ServeDir::new("./static/img"))
         .route_service("/", ServeFile::new("./static/index.html"))
@@ -2261,6 +2295,7 @@ pub async fn main() {
             get(clientinfo).delete(client_delete).post(client_update),
         )
         .route(oidc::SIGNIN_PATH, get(sign_in))
+        .route("/sign_in/request", get(sign_in_request))
         .route(
             oidc::END_SESSION_PATH,
             get(end_session_get).post(end_session_post),
@@ -3372,6 +3407,67 @@ mod login_session_tests {
         assert_eq!(session_id, "abc");
     }
 
+    /// Another try at a passkey starts clean: the DID a finished ceremony stored goes.
+    /// A session without one, or one already signed in, is not written. Needs Redis.
+    #[tokio::test]
+    async fn a_new_passkey_start_forgets_the_verified_did() {
+        use siwx_oidc::db::{DBClient, SessionEntry};
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let mut conn =
+            siwx_oidc::test_support::raw_connection(&siwx_oidc::test_support::redis_url())
+                .await
+                .unwrap();
+        for (verified, signed_in, written) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let id = format!("again-{}", uuid::Uuid::new_v4().simple());
+            // Under the key an older build used, with a shorter life: a write of the
+            // session removes that key.
+            let planted = format!("sessions/{id}");
+            let entry = SessionEntry {
+                siwe_nonce: "n".into(),
+                secret: "s".into(),
+                signin_count: 0,
+                verified_did: verified.then(|| "did:key:zAgain".to_string()),
+                request: None,
+                guest_id: None,
+            };
+            let _: () = bb8_redis::redis::cmd("SET")
+                .arg(&planted)
+                .arg(serde_json::to_string(&entry).unwrap())
+                .arg("EX")
+                .arg(100)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if signed_in {
+                assert!(db.try_mark_session_signed_in(id.clone()).await.unwrap());
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, format!("session={id}").parse().unwrap());
+            let _ = webauthn_authenticate_start(
+                State(super::token_store_fault_tests::state(db.clone())),
+                headers.typed_get::<headers::Cookie>().map(TypedHeader),
+                Query(AuthenticateStartQuery::default()),
+                None,
+            )
+            .await
+            .expect("start");
+            let kept = db.get_session(id).await.unwrap().unwrap().verified_did;
+            assert_eq!(
+                kept.is_some(),
+                verified && !written,
+                "signed in: {signed_in}"
+            );
+            let old_key_left = db.ttl_raw(&planted).await.unwrap() > 0;
+            assert_eq!(old_key_left, !written, "verified: {verified}");
+        }
+    }
+
     /// The page an expired sign-in shows when the client cannot be told: a 400 HTML page
     /// that is never cached and says what happened.
     #[tokio::test]
@@ -3401,7 +3497,7 @@ mod token_store_fault_tests {
     use siwx_oidc::db::grant::{GrantId, KV_GRANT_PREFIX};
     use siwx_oidc::db::tokens;
 
-    fn state(redis: RedisClient) -> AppState {
+    pub(super) fn state(redis: RedisClient) -> AppState {
         let base = url::Url::parse("http://localhost:8000").unwrap();
         let (wa_config, rp_dispatch) =
             wa::build_rp_dispatch(&base, None, None, None).expect("build rp dispatch");

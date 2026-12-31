@@ -46,6 +46,9 @@ struct Claims<'a> {
     iat: i64,
     exp: i64,
     jti: &'a str,
+    /// Absent from the signed bytes when not given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matrix_account: Option<&'a str>,
 }
 
 /// The inputs of one token. Every string is written as given: the DID keeps
@@ -65,6 +68,10 @@ pub struct AccessTokenClaims<'a> {
     /// Issue and expiry instants (Unix seconds) from the store.
     pub iat: i64,
     pub exp: i64,
+    /// The chat account (`@localpart:server`), only for a receiver with
+    /// `account: "existing"`. Never `mxid`: a token with that claim would
+    /// serve as a DID proof, and the signer refuses it.
+    pub matrix_account: Option<&'a str>,
 }
 
 /// Mint one token for `claims`, signed by `signer`. The `jti` is random and
@@ -88,6 +95,7 @@ pub async fn mint(
         iat: claims.iat,
         exp: claims.exp,
         jti: &jti,
+        matrix_account: claims.matrix_account,
     };
     let input = format!(
         "{}.{}",
@@ -114,6 +122,7 @@ mod tests {
             scope: "aqua:read aqua:write",
             iat: 1_800_000_000,
             exp: 1_800_000_300,
+            matrix_account: None,
         }
     }
 
@@ -195,6 +204,7 @@ mod tests {
             iat: c.iat,
             exp: c.exp,
             jti: "j",
+            matrix_account: Some("@abc:example.org"),
         };
         let input = format!(
             "{}.{}",
@@ -210,6 +220,38 @@ mod tests {
         assert_eq!(
             check(&policy, Purpose::AccessToken, input.as_bytes(), c.iat),
             Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_chat_account_is_named_only_when_given() {
+        let key = EcdsaSigningKey::generate();
+        let raw = |token: String| {
+            String::from_utf8(
+                URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let without = raw(mint(&key, &claims()).await.unwrap());
+        assert!(!without.contains("matrix_account"), "{without}");
+        assert!(
+            without.contains("\"exp\":1800000300,\"jti\":\""),
+            "{without}"
+        );
+        let with = raw(mint(
+            &key,
+            &AccessTokenClaims {
+                matrix_account: Some("@abc:example.org"),
+                ..claims()
+            },
+        )
+        .await
+        .unwrap());
+        assert!(
+            with.ends_with(",\"matrix_account\":\"@abc:example.org\"}"),
+            "{with}"
         );
     }
 }

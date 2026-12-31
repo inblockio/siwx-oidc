@@ -1247,6 +1247,19 @@ pub async fn authenticate_finish_step(
     Ok(step)
 }
 
+/// Another try at a passkey starts clean: forget the DID a finished ceremony stored in
+/// this login session. A session without one, or one already signed in, is not written.
+pub async fn forget_verified_did(redis: &RedisClient, session_id: &str) -> Result<()> {
+    let Some(mut session) = redis.get_session(session_id.to_string()).await? else {
+        return Ok(());
+    };
+    if session.verified_did.is_none() || redis.session_is_signed_in(session_id).await? {
+        return Ok(());
+    }
+    session.verified_did = None;
+    redis.set_session(session_id.to_string(), session).await
+}
+
 // -- Account linking ceremony (Phase 2) ------------------------------------
 
 pub async fn link_start(
