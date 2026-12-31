@@ -156,6 +156,19 @@ async fn authorize(
     scope: &str,
     resource: Option<&str>,
 ) -> Authorized {
+    authorize_with(nrc, base, rc, challenge, scope, resource, "").await
+}
+
+/// [`authorize`] with more query parameters (`&name=value`).
+async fn authorize_with(
+    nrc: &Client,
+    base: &str,
+    rc: &RegisteredClient,
+    challenge: &str,
+    scope: &str,
+    resource: Option<&str>,
+    extra: &str,
+) -> Authorized {
     let mut url = format!(
         "{base}/authorize?client_id={}&redirect_uri={}&scope={}&response_type=code&state=rs&code_challenge={}&code_challenge_method=S256",
         urlencoding::encode(&rc.client_id),
@@ -166,6 +179,7 @@ async fn authorize(
     if let Some(resource) = resource {
         url.push_str(&format!("&resource={}", urlencoding::encode(resource)));
     }
+    url.push_str(extra);
     let resp = nrc.get(&url).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER, "authorize 303");
     let location = header_value(&resp, "location");
@@ -494,4 +508,449 @@ async fn a_code_for_the_resource_is_refused_for_another_and_an_unknown_resource_
         "opaque: {}",
         body["access_token"]
     );
+}
+
+// -- A receiver with named apps, existing accounts only, and a sentence ---------
+
+/// `SIWXOIDC_RESOURCES__DIRE2E` and `SIWXOIDC_DEFAULT_CLIENTS__DIRE2E` in `e2e/env.sh`.
+const DIR_RESOURCE: &str = "http://directory.test/io.inblock/directory";
+const DIR_APP_ID: &str = "dire2e";
+const DIR_APP_NAME: &str = "Aqua Directory E2E";
+const DIR_APP_SECRET: &str = "not-a-secret-e2e-fixture";
+const DIR_APP_REDIRECT: &str = "http://localhost:0/callback";
+const DIR_SENTENCE: &str =
+    "Aqua Directory E2E may search the directory for you and learns which Element account is yours.";
+const DIR_SCOPE: &str = "directory:search offline_access";
+
+fn dir_app() -> RegisteredClient {
+    RegisteredClient {
+        client_id: DIR_APP_ID.to_string(),
+        redirect_uri: DIR_APP_REDIRECT.to_string(),
+    }
+}
+
+fn mock() -> String {
+    std::env::var("SYNAPSE_MOCK").unwrap_or_else(|_| {
+        let port = std::env::var("SYNAPSE_MOCK_PORT").unwrap_or_else(|_| "8090".to_string());
+        format!("http://localhost:{port}")
+    })
+}
+
+/// The mock homeserver's state, once its call log has been still for a moment (a
+/// sign-in may publish profile fields after it has answered).
+async fn mock_state(c: &Client) -> Value {
+    let mut last: Option<Value> = None;
+    for _ in 0..20 {
+        let state: Value = c
+            .get(format!("{}/__state", mock()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if last.as_ref().is_some_and(|l| l["calls"] == state["calls"]) {
+            return state;
+        }
+        last = Some(state);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("the mock homeserver's call log never came to rest");
+}
+
+/// The calls since `before` that could write at the homeserver.
+fn writes_since(before: &Value, after: &Value) -> Vec<String> {
+    after["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(before["calls"].as_array().unwrap().len())
+        .map(|call| call.as_str().unwrap().to_string())
+        .filter(|call| {
+            let (method, path) = call.split_once(' ').unwrap();
+            method != "GET" && path != "/_matrix/client/v3/keys/query"
+        })
+        .collect()
+}
+
+fn has_account(state: &Value, did: &str) -> bool {
+    let names = [
+        siwx_oidc::mxid::localpart_for(did),
+        siwx_oidc::mxid::legacy_localpart(did),
+    ];
+    state["existing_users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| names.iter().any(|n| u == n.as_str()))
+}
+
+/// A login session, as `/authorize` left it.
+struct Session {
+    cookie: String,
+    nonce: String,
+    domain: String,
+    verifier: String,
+}
+
+async fn open_session(
+    nrc: &Client,
+    base: &str,
+    rc: &RegisteredClient,
+    scope: &str,
+    resource: Option<&str>,
+    extra: &str,
+) -> Session {
+    let (verifier, challenge) = pkce_pair();
+    match authorize_with(nrc, base, rc, &challenge, scope, resource, extra).await {
+        Authorized::LoginPage {
+            session_cookie,
+            nonce,
+            domain,
+        } => Session {
+            cookie: session_cookie,
+            nonce,
+            domain,
+            verifier,
+        },
+        Authorized::BackToClient(q) => panic!("authorize went back to the app: {q:?}"),
+    }
+}
+
+async fn dir_session(nrc: &Client, base: &str, extra: &str) -> Session {
+    open_session(nrc, base, &dir_app(), DIR_SCOPE, Some(DIR_RESOURCE), extra).await
+}
+
+/// `GET /sign_in/request`, as the page calls it.
+async fn sign_in_request(nrc: &Client, base: &str, s: &Session) -> reqwest::Response {
+    nrc.get(format!("{base}/sign_in/request"))
+        .header("cookie", &s.cookie)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The `siwx_told=...` pair the answer set, if it set one.
+fn told_set_cookie(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|v| v.starts_with("siwx_told="))
+}
+
+async fn told(nrc: &Client, base: &str, s: &Session) -> String {
+    let resp = sign_in_request(nrc, base, s).await;
+    assert_eq!(resp.status(), StatusCode::OK, "sign_in/request");
+    let cookie = told_set_cookie(&resp).expect("a siwx_told cookie");
+    cookie.split(';').next().unwrap().to_string()
+}
+
+/// `/sign_in` with the wallet's signature; where it sends the browser.
+async fn sign_in_location(
+    nrc: &Client,
+    base: &str,
+    rc: &RegisteredClient,
+    w: &Wallet,
+    s: &Session,
+    told: Option<&str>,
+) -> String {
+    let message = login_message(w, base, &s.domain, &s.nonce, &rc.redirect_uri);
+    let signature = eip191_sign(&w.key, &message);
+    let siwx =
+        serde_json::to_string(&json!({ "did": w.did, "message": message, "signature": signature }))
+            .unwrap();
+    let mut cookie = format!("{}; siwx={}", s.cookie, urlencoding::encode(&siwx));
+    if let Some(told) = told {
+        cookie.push_str(&format!("; {told}"));
+    }
+    let resp = nrc
+        .get(format!("{base}/sign_in"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    if status != StatusCode::SEE_OTHER {
+        panic!("sign_in answered {status}: {}", resp.text().await.unwrap());
+    }
+    header_value(&resp, "location")
+}
+
+/// An ordinary sign-in with a public client, which makes the chat account.
+async fn make_account(nrc: &Client, c: &Client, base: &str, w: &Wallet) {
+    let before = mock_state(c).await;
+    let rc = register_client(c, base).await;
+    let (code, verifier) = code_flow(nrc, base, &rc, w, "openid", None).await;
+    let (status, body) = exchange(c, base, &rc, &code, &verifier, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = mock_state(c).await;
+    assert!(
+        has_account(&after, &w.did),
+        "the ordinary sign-in made the account"
+    );
+    // Proof that the "no writing call" checks below can see a write at all.
+    assert!(!writes_since(&before, &after).is_empty());
+}
+
+/// A token request of the fixed app, with or without its secret.
+async fn dir_token(
+    c: &Client,
+    base: &str,
+    secret: bool,
+    form: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut req = c.post(format!("{base}/token")).form(form);
+    if secret {
+        req = req.basic_auth(DIR_APP_ID, Some(DIR_APP_SECRET));
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// Sign in to the directory with a key that has an account; the token response.
+async fn dir_tokens(nrc: &Client, c: &Client, base: &str, w: &Wallet) -> Value {
+    let s = dir_session(nrc, base, "").await;
+    let cookie = told(nrc, base, &s).await;
+    let location = sign_in_location(nrc, base, &dir_app(), w, &s, Some(&cookie)).await;
+    let code = parse_query(&location)
+        .get("code")
+        .unwrap_or_else(|| panic!("no code: {location}"))
+        .clone();
+    let (status, body) = dir_token(
+        c,
+        base,
+        true,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", DIR_APP_ID),
+            ("redirect_uri", DIR_APP_REDIRECT),
+            ("code_verifier", &s.verifier),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+fn matrix_account(did: &str) -> String {
+    format!("@{}:matrix.test", siwx_oidc::mxid::localpart_for(did))
+}
+
+#[tokio::test]
+#[ignore = "requires live e2e stack (e2e/up.sh)"]
+async fn a_new_key_goes_back_to_the_app_with_no_account_and_nothing_is_made() {
+    let base = oidc();
+    let nrc = no_redirect_client();
+    let c = Client::new();
+    for (extra, fragment) in [("&response_mode=fragment", true), ("", false)] {
+        let w = new_wallet();
+        let before = mock_state(&c).await;
+        let s = dir_session(&nrc, &base, extra).await;
+        let cookie = told(&nrc, &base, &s).await;
+        let location = sign_in_location(&nrc, &base, &dir_app(), &w, &s, Some(&cookie)).await;
+        assert!(location.starts_with(DIR_APP_REDIRECT), "{location}");
+        let url = reqwest::Url::parse(&location).unwrap();
+        let carried = if fragment {
+            assert!(url.query().is_none(), "in the fragment: {location}");
+            url.fragment()
+        } else {
+            assert!(url.fragment().is_none(), "in the query: {location}");
+            url.query()
+        };
+        let q = parse_query(&format!("?{}", carried.expect("an answer")));
+        assert_eq!(
+            q.get("error").map(String::as_str),
+            Some("no_account"),
+            "{location}"
+        );
+        assert_eq!(q.get("state").map(String::as_str), Some("rs"), "{location}");
+        assert!(!q.contains_key("code"), "{location}");
+        let after = mock_state(&c).await;
+        assert!(!has_account(&after, &w.did), "no account was made");
+        assert_eq!(writes_since(&before, &after), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live e2e stack (e2e/up.sh)"]
+async fn a_key_with_an_account_gets_a_pass_that_names_it_and_so_does_the_renewal() {
+    let base = oidc();
+    let nrc = no_redirect_client();
+    let c = Client::new();
+    let w = new_wallet();
+    make_account(&nrc, &c, &base, &w).await;
+
+    // The sign-in for the receiver writes nothing at the homeserver.
+    let before = mock_state(&c).await;
+    let body = dir_tokens(&nrc, &c, &base, &w).await;
+    let after = mock_state(&c).await;
+    assert_eq!(writes_since(&before, &after), Vec::<String>::new());
+
+    let pass = body["access_token"].as_str().unwrap();
+    let claims = verified_claims(&c, &base, pass).await;
+    assert_eq!(claims["aud"], DIR_RESOURCE);
+    assert_eq!(claims["sub"], w.did);
+    assert_eq!(claims["client_id"], DIR_APP_ID);
+    assert_eq!(claims["matrix_account"], matrix_account(&w.did), "{claims}");
+    assert!(claims.get("mxid").is_none(), "{claims}");
+
+    // The homeserver itself does not accept the pass.
+    let secret = std::env::var("SIWEOIDC_MAS_SHARED_SECRET")
+        .or_else(|_| std::env::var("SIWXOIDC_MAS_SHARED_SECRET"))
+        .unwrap_or_else(|_| "testsecret".to_string());
+    let resp = c
+        .post(format!("{base}/oauth2/introspect"))
+        .bearer_auth(secret)
+        .form(&[("token", pass)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "introspect");
+    let introspected: Value = resp.json().await.unwrap();
+    assert_eq!(introspected["active"], false, "{introspected}");
+
+    // Renewal: refused without the client's secret, and the ticket survives that.
+    let rt = body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt.as_str()),
+        ("client_id", DIR_APP_ID),
+    ];
+    let (status, refused) = dir_token(&c, &base, false, &form).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED,
+        "{status} {refused}"
+    );
+    assert!(refused.get("access_token").is_none(), "{refused}");
+    let (status, renewed) = dir_token(&c, &base, true, &form).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let again = verified_claims(&c, &base, renewed["access_token"].as_str().unwrap()).await;
+    assert_eq!(again["aud"], DIR_RESOURCE);
+    assert_eq!(again["matrix_account"], matrix_account(&w.did), "{again}");
+    assert_ne!(again["jti"], claims["jti"]);
+}
+
+#[tokio::test]
+#[ignore = "requires live e2e stack (e2e/up.sh)"]
+async fn an_app_that_calls_itself_by_the_same_name_is_not_the_named_app() {
+    let base = oidc();
+    let nrc = no_redirect_client();
+    let c = Client::new();
+    let redirect_uri = format!("{base}/callback");
+    let reg: Value = c
+        .post(format!("{base}/register"))
+        .json(&json!({
+            "client_name": DIR_APP_NAME,
+            "redirect_uris": [&redirect_uri],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rc = RegisteredClient {
+        client_id: reg["client_id"].as_str().unwrap().to_string(),
+        redirect_uri,
+    };
+    let (_, challenge) = pkce_pair();
+    match authorize(&nrc, &base, &rc, &challenge, DIR_SCOPE, Some(DIR_RESOURCE)).await {
+        Authorized::BackToClient(q) => {
+            assert_eq!(
+                q.get("error").map(String::as_str),
+                Some("unauthorized_client"),
+                "{q:?}"
+            );
+            assert_eq!(q["state"], "rs");
+        }
+        Authorized::LoginPage { .. } => panic!("another app must not reach the login page"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live e2e stack (e2e/up.sh)"]
+async fn without_the_told_cookie_there_is_no_code_and_the_session_stays() {
+    let base = oidc();
+    let nrc = no_redirect_client();
+    let c = Client::new();
+    let w = new_wallet();
+    make_account(&nrc, &c, &base, &w).await;
+
+    let s = dir_session(&nrc, &base, "").await;
+    let other = dir_session(&nrc, &base, "").await;
+    let others_cookie = told(&nrc, &base, &other).await;
+    // No cookie, then the cookie of another session.
+    for cookie in [None, Some(others_cookie.as_str())] {
+        let location = sign_in_location(&nrc, &base, &dir_app(), &w, &s, cookie).await;
+        assert!(location.starts_with(DIR_APP_REDIRECT), "{location}");
+        let q = parse_query(&location);
+        assert_eq!(
+            q.get("error").map(String::as_str),
+            Some("temporarily_unavailable"),
+            "{location}"
+        );
+        assert!(!q.contains_key("code"), "{location}");
+    }
+    // The same session, with its own cookie, finishes.
+    let cookie = told(&nrc, &base, &s).await;
+    let location = sign_in_location(&nrc, &base, &dir_app(), &w, &s, Some(&cookie)).await;
+    assert!(parse_query(&location).contains_key("code"), "{location}");
+}
+
+#[tokio::test]
+#[ignore = "requires live e2e stack (e2e/up.sh)"]
+async fn sign_in_request_says_what_the_page_has_to_show() {
+    let base = oidc();
+    let nrc = no_redirect_client();
+    let c = Client::new();
+
+    let s = dir_session(&nrc, &base, "").await;
+    let resp = sign_in_request(&nrc, &base, &s).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(header_value(&resp, "cache-control"), "no-store");
+    let cookie = told_set_cookie(&resp).expect("a siwx_told cookie");
+    for attribute in ["Path=/sign_in", "HttpOnly", "SameSite=Strict"] {
+        assert!(cookie.contains(attribute), "{attribute}: {cookie}");
+    }
+    assert_eq!(
+        cookie.contains("Secure"),
+        base.starts_with("https"),
+        "{cookie}"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({ "app": DIR_APP_NAME, "receiver": { "sentence": DIR_SENTENCE, "account": "existing" } })
+    );
+
+    // An ordinary request: the app's name, no receiver, no cookie.
+    let rc = register_client(&c, &base).await;
+    let s = open_session(&nrc, &base, &rc, "openid", None, "").await;
+    let resp = sign_in_request(&nrc, &base, &s).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(header_value(&resp, "cache-control"), "no-store");
+    assert!(told_set_cookie(&resp).is_none());
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({ "app": rc.client_id, "receiver": null }));
+
+    // Without a login session.
+    let resp = nrc
+        .get(format!("{base}/sign_in/request"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

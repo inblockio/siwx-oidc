@@ -58,3 +58,16 @@ fi
 if [ -z "${SIWXOIDC_RESOURCES__MCPE2E:-}" ]; then
   export SIWXOIDC_RESOURCES__MCPE2E='{"uri":"http://mcp.test/mcp","scopes":["aqua:read","aqua:write"]}'
 fi
+# A receiver with named apps, existing accounts only and a sentence (tests/e2e_resource_binding.rs,
+# e2e/browser/receiver-real.spec.mjs), and its one app, a generic-class static client.
+#
+# Like the mail client, both belong to the Matrix-mode server only: a generic-mode server
+# (the second server of e2e_backchannel_logout) refuses a generic-class client, and a receiver
+# that names a missing client or wants existing accounts without a Synapse. Start that server
+# without SIWXOIDC_RESOURCES__DIRE2E and SIWXOIDC_DEFAULT_CLIENTS__DIRE2E.
+if [ -z "${SIWXOIDC_RESOURCES__DIRE2E:-}" ]; then
+  export SIWXOIDC_RESOURCES__DIRE2E='{"uri":"http://directory.test/io.inblock/directory","scopes":["directory:search"],"apps":["dire2e"],"account":"existing","sentence":"{app} may search the directory for you and learns which Element account is yours."}'
+fi
+if [ -z "${SIWXOIDC_DEFAULT_CLIENTS__DIRE2E:-}" ]; then
+  export SIWXOIDC_DEFAULT_CLIENTS__DIRE2E='{"secret":"not-a-secret-e2e-fixture","class":"generic","allowed_scopes":["openid","offline_access"],"metadata":{"client_name":"Aqua Directory E2E","redirect_uris":["http://localhost:0/callback"],"token_endpoint_auth_method":"client_secret_basic","grant_types":["authorization_code","refresh_token"]}}'
+fi
