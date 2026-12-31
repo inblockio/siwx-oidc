@@ -16,6 +16,7 @@
 		type LoginUiEvent,
 		type LoginUiState,
 	} from './loginReducer';
+	import { askSignInRequest, type SignInView } from './signInRequest';
 
 	export let domain: string;
 	export let nonce: string;
@@ -46,6 +47,10 @@
 
 	let client_metadata: any = {};
 	let mounted = false;
+	// null until /sign_in/request has answered (or has not, in time): the buttons
+	// wait for it, so nobody signs in before the sentence is on the page.
+	let view: SignInView | null = null;
+	$: appName = view?.app || client_metadata.client_name || domain;
 	// The operator's terms and privacy policy, read from discovery
 	// (`op_tos_uri`, `op_policy_uri`), the same values the server-rendered
 	// pages link. Unset means none was configured, and the footer links nothing.
@@ -104,6 +109,9 @@
 			})
 			.catch((e) => console.error(e));
 
+		// Asked beside the client metadata. Never rejects, gives up after 5 s.
+		const asked = askSignInRequest(`${window.location.origin}/sign_in/request`);
+
 		// Only fetch client metadata when a real client_id is present. A bare-root
 		// visit carries no client_id; fetching /client/null (or /client/undefined)
 		// 404s and dead-ends the page.
@@ -116,6 +124,7 @@
 			}
 		}
 
+		view = await asked;
 		await reconnect(config);
 		mounted = true;
 	});
@@ -181,6 +190,11 @@
 			secure: window.location.protocol === 'https:',
 		});
 
+		// An existing account only: there is no linking step.
+		if (view?.existingOnly) {
+			proceedToSignIn();
+			return;
+		}
 		dispatch({ type: 'WALLET_SIGNED' });
 	}
 
@@ -521,7 +535,32 @@
 				{/if}
 			</div>
 
-			{#if newUserGate}
+			{#if !view}
+				<!-- Waiting for /sign_in/request: no buttons yet. -->
+			{:else if view.reload}
+				<!-- The answer began and was lost: its cookie is set, so no buttons. -->
+				<div class="auth-section">
+					<p class="no-account" role="alert">Please reload this page.</p>
+				</div>
+			{:else if newUserGate && view.existingOnly}
+				<!-- === A key without an account, where none may be made === -->
+				<div class="auth-section gate-section">
+					<p class="no-account" role="alert">
+						This key has no Element account. Take the key you use in Element.
+					</p>
+
+					<div class="link-actions">
+						<button class="btn btn-primary" on:click={gateTryAnother}>
+							<span>Try another passkey</span>
+						</button>
+						<!-- /sign_in sends the app `no_account`. -->
+						<button class="btn btn-ghost" on:click={proceedToSignIn}>
+							<span>Back to {appName}</span>
+						</button>
+					</div>
+				</div>
+
+			{:else if newUserGate}
 				<!-- === New-user gate: a passkey resolving to a brand-new account === -->
 				<!-- Nothing is provisioned yet; Continue navigates to /sign_in (which
 				     creates the account), Try another returns to the picker. -->
@@ -557,8 +596,12 @@
 				<div class="auth-section">
 					<h1 class="title">Sign in</h1>
 					<p class="subtitle">
-						Continue to {client_metadata.client_name || domain}
+						Continue to {appName}
 					</p>
+
+					{#if view.sentence}
+						<p class="consent" id="consent-sentence">{view.sentence}</p>
+					{/if}
 
 					{#if detectedMxid}
 						<!-- Detected-account affordance: the picker is scoped to this account. -->
@@ -572,6 +615,7 @@
 					<button
 						class="btn btn-primary"
 						disabled={passkeyLoading}
+						aria-describedby={view.sentence ? 'consent-sentence' : undefined}
 						on:click={() => handlePasskeySignIn()}
 					>
 						<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="btn-icon">
@@ -620,16 +664,18 @@
 						</p>
 					{/if}
 
-					<p class="register-hint">
-						No passkey yet?
-						<button
-							class="link-btn"
-							disabled={passkeyLoading}
-							on:click={handlePasskeyRegister}
-						>
-							Create one
-						</button>
-					</p>
+					{#if !view.existingOnly}
+						<p class="register-hint">
+							No passkey yet?
+							<button
+								class="link-btn"
+								disabled={passkeyLoading}
+								on:click={handlePasskeyRegister}
+							>
+								Create one
+							</button>
+						</p>
+					{/if}
 					<!-- Divider -->
 					<div class="divider">
 						<div class="divider-line"></div>
@@ -677,7 +723,7 @@
 						<h1 class="title">Passkey linked</h1>
 						<p class="subtitle">You can use it to sign in next time without a wallet.</p>
 						<button class="btn btn-primary" on:click={proceedToSignIn}>
-							<span>Continue to {client_metadata.client_name || domain}</span>
+							<span>Continue to {appName}</span>
 							<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="btn-icon btn-icon-right">
 								<path fill-rule="evenodd" d="M3 10a.75.75 0 0 1 .75-.75h10.638L10.23 5.29a.75.75 0 1 1 1.04-1.08l5.5 5.25a.75.75 0 0 1 0 1.08l-5.5 5.25a.75.75 0 1 1-1.04-1.08l4.158-3.96H3.75A.75.75 0 0 1 3 10Z" clip-rule="evenodd" />
 							</svg>
@@ -889,6 +935,29 @@
 		line-height: 1.5;
 		color: rgba(0, 0, 0, 0.4);
 		margin: 0 0 28px;
+	}
+
+	/* ---- Receiver consent: the sentence the person says yes to ---- */
+
+	.consent {
+		box-sizing: border-box;
+		width: 100%;
+		margin: -12px 0 20px;
+		padding: 12px 14px;
+		border: 1px solid rgba(232, 97, 26, 0.3);
+		border-radius: 10px;
+		background: #fff7f2;
+		color: #1a1a1a;
+		font-size: 14px;
+		line-height: 1.5;
+		overflow-wrap: anywhere;
+	}
+
+	.no-account {
+		margin: 0 0 24px;
+		color: #1a1a1a;
+		font-size: 15px;
+		line-height: 1.5;
 	}
 
 	/* ---- Detected-account affordance + new-user gate (Task 5) ---- */
