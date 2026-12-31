@@ -19,13 +19,21 @@
 # because it ran less is red. Change the number together with the tests.
 #
 # Usage:
-#   synapse-modules/run-tests.sh                  # all tests
+#   synapse-modules/run-tests.sh                  # all tests, on SQLite
+#   synapse-modules/run-tests.sh --postgres       # the same on PostgreSQL; comes first, test ids may follow
 #   synapse-modules/run-tests.sh inblock_directory_tests.test_directory_module.DirectoryModuleTestCase.test_term_bounds
 #                                                 # arguments replace the default target and go to trial
 #   SYNAPSE_TAG=v1.167.1 synapse-modules/run-tests.sh   # another tag than the file's
 #   synapse-modules/run-tests.sh --print-tag      # print the tag that would be tested and exit
 #
 # CI. The job "inblock_directory tests" in .github/workflows/ci.yml runs this script.
+#
+# --postgres needs a reachable server and its login in SYNAPSE_POSTGRES_HOST, _PORT, _USER and
+# _PASSWORD (Synapse's test harness creates and drops its own databases there). The script
+# installs psycopg2-binary into the venv for it.
+#
+# The module checks signatures with `joserfc`, in the version written down in the file
+# `joserfc-version` next to this script; the script installs it into the venv.
 #
 # Needs: git, network on the first run, a Rust toolchain (cargo) for the extension, and
 # either `uv` (preferred) or python3.13 with venv.
@@ -34,12 +42,15 @@
 #   SIWX_DIRECTORY_TESTS_DIR   where the checkout, venv and trial output live, on disk and
 #                              never tmpfs (default ~/.cache)
 #
-# Exit code: trial's if it is not 0; 1 if tests are missing, skipped or a file did not
-# load; 2 for a setup problem.
+# Exit code: trial's if it is not 0; 1 if tests are missing or a file did not load, or if a
+# test was skipped (also with test ids as arguments); 2 for a setup problem.
 
 set -euo pipefail
 
 MODULES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+POSTGRES=0
+[ "${1:-}" != "--postgres" ] || { POSTGRES=1; shift; }
 
 case "${1:-}" in
   -h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -51,6 +62,8 @@ TAG="${SYNAPSE_TAG:-$(cat "${MODULES_DIR}/synapse-version")}"
 if [ "${1:-}" = "--print-tag" ]; then echo "$TAG"; exit 0; fi
 
 BASE="${SIWX_DIRECTORY_TESTS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}"
+# Absolute: trial runs from the checkout, and the check for /tmp below must see the real place.
+BASE="$(realpath -m "$BASE")"
 SRC="${BASE}/synapse-${TAG}"
 VENV="${BASE}/synapse-${TAG}-venv"
 STAMP="${VENV}/.inblock-directory-tests-installed"
@@ -79,6 +92,26 @@ if [ ! -f "$STAMP" ]; then
     "${VENV}/bin/pip" install -e "${SRC}[test]"
   fi
   touch "$STAMP"
+fi
+
+# Outside the block above, so that a venv made earlier gets it too and follows the file.
+JOSERFC="$(cat "${MODULES_DIR}/joserfc-version")"
+[[ "$JOSERFC" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "joserfc-version: not a version: '${JOSERFC}'" >&2; exit 2; }
+pip_install() {
+  if command -v uv >/dev/null; then VIRTUAL_ENV="$VENV" uv pip install "$@"
+  else "${VENV}/bin/pip" install "$@"; fi
+}
+if [ "$("${VENV}/bin/python" -c 'from importlib.metadata import version; print(version("joserfc"))' 2>/dev/null)" != "$JOSERFC" ]; then
+  pip_install "joserfc==${JOSERFC}"
+fi
+
+if [ "$POSTGRES" = 1 ]; then
+  for v in SYNAPSE_POSTGRES_HOST SYNAPSE_POSTGRES_USER SYNAPSE_POSTGRES_PASSWORD; do
+    [ -n "${!v:-}" ] || { echo "--postgres needs ${v}" >&2; exit 2; }
+  done
+  export SYNAPSE_POSTGRES=1
+  "${VENV}/bin/python" -c 'import psycopg2' 2>/dev/null || pip_install psycopg2-binary
+  TRIAL_TMP="${TRIAL_TMP}-postgres"
 fi
 
 # trial runs from the checkout so that Synapse's `tests` package (the framework) imports.
@@ -115,6 +148,8 @@ if [ "$ALL" = 1 ]; then
     [ "$RC" != 0 ] || RC=1
   fi
 fi
+# A skipped test is a test that did not run: red, whichever tests were asked for.
+[ "$(count skips)" = 0 ] || [ "$RC" != 0 ] || RC=1
 [ "$NOT_LOADED" = 0 ] || [ "$RC" != 0 ] || RC=1
 
 echo "run-tests.sh: Synapse ${TAG}: ${SUMMARY}"
