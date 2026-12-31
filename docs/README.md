@@ -9,6 +9,7 @@ An index of the documentation in this repository. Start with the project
 |---|---|
 | [agents.md](agents.md) | Signing in software agents with their own key: `siwx-oidc-auth` CLI and library, stable devices, refresh, the device flow, verifying other parties, key custody |
 | [directory.md](directory.md) | The directory client for services (`siwx_oidc_auth::directory`): finding people by name with a verified DID over two transports, the service's own sign-in, the result shape, proof checking, caches and revocation, the shared test vectors |
+| [directory-search.md](directory-search.md) | Operator guide for the Synapse module `inblock_directory` (`synapse-modules/`): the server side of the directory, its endpoint, who gets what, configuration, logs |
 | [identity-model.md](identity-model.md) | The three identifiers (alias, MXID, DID), MXID derivation and grandfathering, the `io.inblock.did` wire format, trust model, publication, verification, `GET /resolve`, the `io.inblock.mxid` claim |
 | [matrix-integration.md](matrix-integration.md) | Wiring siwx-oidc into Synapse, dependencies and risks, MSC3861 history, token model, admin-token mint, device lifecycle, MSC4191 account management, device-code/QR login, cross-signing, what is not supported |
 | [passkeys.md](passkeys.md) | WebAuthn architecture, DID derivation, linking to a wallet, picker scoping, the new-account policy, unknown credentials |
