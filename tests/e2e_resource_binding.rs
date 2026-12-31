@@ -936,7 +936,7 @@ async fn sign_in_request_says_what_the_page_has_to_show() {
         json!({ "app": DIR_APP_NAME, "receiver": { "sentence": DIR_SENTENCE, "account": "existing" } })
     );
 
-    // An ordinary request: the app's name, no receiver, no cookie.
+    // An ordinary request of an app without a name: its return host, no receiver, no cookie.
     let rc = register_client(&c, &base).await;
     let s = open_session(&nrc, &base, &rc, "openid", None, "").await;
     let resp = sign_in_request(&nrc, &base, &s).await;
@@ -944,7 +944,9 @@ async fn sign_in_request_says_what_the_page_has_to_show() {
     assert_eq!(header_value(&resp, "cache-control"), "no-store");
     assert!(told_set_cookie(&resp).is_none());
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, json!({ "app": rc.client_id, "receiver": null }));
+    let host = reqwest::Url::parse(&base).unwrap();
+    let host = host.host_str().unwrap();
+    assert_eq!(body, json!({ "app": host, "receiver": null }));
 
     // Without a login session.
     let resp = nrc
