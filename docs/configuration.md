@@ -470,7 +470,7 @@ below, for every registered client.
 |---|---|---|
 | `apps` | a list of client ids, each one in `default_clients` | Only these clients may ask for the resource. Every other one is refused: at `/authorize` with `unauthorized_client`, at the code exchange with `invalid_target`, at a renewal with `unauthorized_client`. |
 | `account` | `"existing"` (the only value) | A key without a chat account is refused at `/sign_in` with `no_account`, and no account is made. Nothing is written at the homeserver, and the token names the account in `matrix_account` (`@localpart:server`). A homeserver that cannot answer is `temporarily_unavailable`, never `no_account`. |
-| `sentence` | 1 to 300 characters, no control characters | What the person says yes to on the sign-in page; `{app}` is replaced by the client's registered name (`GET /sign_in/request`). `/sign_in` issues a code only for a session the page was told it, else `temporarily_unavailable`. |
+| `sentence` | 1 to 300 characters, no control characters | What the person says yes to on the sign-in page; `{app}` is replaced by the client's registered name, else the host of its return address, else its id (`GET /sign_in/request`). `/sign_in` issues a code only for a session the page was told it, else `temporarily_unavailable`. |
 
 Start-up also refuses:
 
@@ -480,6 +480,10 @@ Start-up also refuses:
 - `account: "existing"` without `synapse_endpoint`, `mas_shared_secret` or `matrix_server_name`;
 - a `sentence` without `apps` (any client that registers itself would choose the name in `{app}`);
 - an empty `sentence`, one over 300 characters or one with a control character.
+
+`account` and `sentence` belong to a resource from its first day. To add them to a resource in
+use, or to change what the sentence allows, give it a new `uri`, because permissions given
+before go on.
 
 A build before this one refuses to start with these members in the file. For a way back, take the
 resource out of the settings first (its renewals stop at once), then start the older program. The
@@ -518,6 +522,11 @@ is bound to it for its whole flow, whatever the client's class:
   is `unauthorized_client`. The refresh token stays as it is and works again when the entry is back.
 - Errors that go back to the client for such a request are in the fragment for
   `response_mode=fragment`, else in the query.
+
+The first key in `/jwk` is the one that signs; the keys after it are retired and only confirm
+what was signed before. So a resource server accepts access tokens from the first key only,
+reads `/jwk` again when a token names a key id it does not know, and stops using a key set it
+could not refresh for 15 minutes.
 
 Discovery lists every configured resource's scopes in `scopes_supported`. Changing or removing an
 entry does not end the grants already issued for it, but a removed resource's refresh tokens are

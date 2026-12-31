@@ -1068,6 +1068,8 @@ async fn webauthn_authenticate_start(
 ) -> Result<Json<AuthenticateStartResponse>, CustomError> {
     let (cookies, session_id) = login_session(cookies)?;
     let session_id = session_id.as_str();
+    // `/sign_in` prefers a verified DID to a wallet signature.
+    wa::forget_verified_did(&state.redis_client, session_id).await?;
 
     // Escape hatch: `?all=1` OR JSON `{"all": true}` forces usernameless even with
     // a cookie ("use a different passkey").
@@ -3405,6 +3407,67 @@ mod login_session_tests {
         assert_eq!(session_id, "abc");
     }
 
+    /// Another try at a passkey starts clean: the DID a finished ceremony stored goes.
+    /// A session without one, or one already signed in, is not written. Needs Redis.
+    #[tokio::test]
+    async fn a_new_passkey_start_forgets_the_verified_did() {
+        use siwx_oidc::db::{DBClient, SessionEntry};
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let mut conn =
+            siwx_oidc::test_support::raw_connection(&siwx_oidc::test_support::redis_url())
+                .await
+                .unwrap();
+        for (verified, signed_in, written) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let id = format!("again-{}", uuid::Uuid::new_v4().simple());
+            // Under the key an older build used, with a shorter life: a write of the
+            // session removes that key.
+            let planted = format!("sessions/{id}");
+            let entry = SessionEntry {
+                siwe_nonce: "n".into(),
+                secret: "s".into(),
+                signin_count: 0,
+                verified_did: verified.then(|| "did:key:zAgain".to_string()),
+                request: None,
+                guest_id: None,
+            };
+            let _: () = bb8_redis::redis::cmd("SET")
+                .arg(&planted)
+                .arg(serde_json::to_string(&entry).unwrap())
+                .arg("EX")
+                .arg(100)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if signed_in {
+                assert!(db.try_mark_session_signed_in(id.clone()).await.unwrap());
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, format!("session={id}").parse().unwrap());
+            let _ = webauthn_authenticate_start(
+                State(super::token_store_fault_tests::state(db.clone())),
+                headers.typed_get::<headers::Cookie>().map(TypedHeader),
+                Query(AuthenticateStartQuery::default()),
+                None,
+            )
+            .await
+            .expect("start");
+            let kept = db.get_session(id).await.unwrap().unwrap().verified_did;
+            assert_eq!(
+                kept.is_some(),
+                verified && !written,
+                "signed in: {signed_in}"
+            );
+            let old_key_left = db.ttl_raw(&planted).await.unwrap() > 0;
+            assert_eq!(old_key_left, !written, "verified: {verified}");
+        }
+    }
+
     /// The page an expired sign-in shows when the client cannot be told: a 400 HTML page
     /// that is never cached and says what happened.
     #[tokio::test]
@@ -3434,7 +3497,7 @@ mod token_store_fault_tests {
     use siwx_oidc::db::grant::{GrantId, KV_GRANT_PREFIX};
     use siwx_oidc::db::tokens;
 
-    fn state(redis: RedisClient) -> AppState {
+    pub(super) fn state(redis: RedisClient) -> AppState {
         let base = url::Url::parse("http://localhost:8000").unwrap();
         let (wa_config, rp_dispatch) =
             wa::build_rp_dispatch(&base, None, None, None).expect("build rp dispatch");

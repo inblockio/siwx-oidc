@@ -93,6 +93,46 @@ test('a passkey without an account: the page says so, and Back brings no_account
   expect(writesSince(before, after)).toEqual([]);
 });
 
+test('another try after a passkey without an account: the wallet counts and a code arrives', async ({ page }) => {
+  const w = makeWallet();
+  const seeded = await fetch(`${MOCK}/__seed_user`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ localpart: localpartFor(w.did), displayname: 'Has Account' }),
+  });
+  expect(seeded.ok).toBeTruthy();
+
+  await addVirtualAuthenticator(page);
+  await page.context().addCookies([{ name: 'session', value: 'real-again-sess', url: BASE }]);
+  await page.goto('/account');
+  await registerPasskey(page);
+  await page.context().clearCookies();
+  await injectMockWallet(page, w);
+
+  const before = await mockState();
+  await openDirectoryLogin(page);
+  await passkeyButton(page).click();
+  await expect(page.getByText(NO_ACCOUNT)).toBeVisible();
+
+  // The picker of the second try is closed without a passkey.
+  await page.evaluate(() => {
+    navigator.credentials.get = () =>
+      Promise.reject(new DOMException('cancelled', 'NotAllowedError'));
+  });
+  await page.getByRole('button', { name: 'Try another passkey' }).click();
+  await expect(page.getByText('Passkey authentication was cancelled.')).toBeVisible();
+
+  const answer = signInAnswer(page);
+  await page.getByRole('button', { name: 'Sign in with Ethereum' }).click();
+  const { status, location } = await answer;
+  expect(status).toBe(303);
+  const got = new URL(location).searchParams;
+  expect(got.get('error'), location).toBeNull();
+  expect(got.get('code'), location).toBeTruthy();
+
+  expect(writesSince(before, await mockState())).toEqual([]);
+});
+
 test('a wallet with an account: the sentence, one signature, no linking step, a code', async ({ page }) => {
   const w = makeWallet();
   const seeded = await fetch(`${MOCK}/__seed_user`, {

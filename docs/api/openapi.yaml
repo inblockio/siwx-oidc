@@ -245,7 +245,7 @@ paths:
         Reads the login session cookie and answers the app and, for a request
         bound to a resource (RFC 8707), the resource's `sentence` with `{app}`
         filled in and its account rule. `app` is the client's registered name,
-        else its id. For a resource with a `sentence` the answer also sets the
+        else the host of the request's return address, else the client id. For a resource with a `sentence` the answer also sets the
         cookie `siwx_told` (`Path=/sign_in`, HttpOnly, SameSite=Strict, Secure
         on https, the lifetime of the login session), which fits this one
         session; `/sign_in` issues no code for such a resource without it.

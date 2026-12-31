@@ -2450,7 +2450,7 @@ fn configured_resources(config: &crate::config::Config) -> Result<resource::Regi
 /// What the sign-in page is told about the request it completes.
 #[derive(Debug, Serialize)]
 pub struct SignInRequestInfo {
-    /// The client's registered name, else its id.
+    /// The client's registered name, else the host of its return address, else its id.
     pub app: String,
     /// `None` for a request bound to no resource.
     pub receiver: Option<ReceiverInfo>,
@@ -2481,7 +2481,14 @@ pub async fn sign_in_request(
     };
     let request = bound_request(&session)?;
     let client = db_client.get_client(request.client_id.clone()).await?;
-    let app = device_display_name(&request.client_id, client.as_ref());
+    // Without a registered name the person knows the app by where it sends them back.
+    let host = Url::parse(&request.redirect_uri)
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_string()));
+    let app = device_display_name(
+        host.as_deref().unwrap_or(&request.client_id),
+        client.as_ref(),
+    );
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2520,6 +2527,22 @@ pub async fn sign_in_request(
     Ok((headers, Json(SignInRequestInfo { app, receiver })))
 }
 
+/// An error answered before the rest of an authorization request is read: `pairs` go into
+/// the query of the (validated) redirect URI; for a request that names a `resource` and asks
+/// for `response_mode=fragment`, into its fragment.
+fn early_authorization_error(params: &AuthorizeParams, pairs: &[(&str, &str)]) -> CustomError {
+    let mut url = params.redirect_uri.url().clone();
+    if params.resource.is_some() && params.response_mode.as_deref() == Some("fragment") {
+        let fragment = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        url.set_fragment(Some(&fragment));
+    } else {
+        url.query_pairs_mut().extend_pairs(pairs);
+    }
+    CustomError::Redirect(url.to_string())
+}
+
 pub async fn authorize_bound(
     params: AuthorizeParams,
     db_client: &DBClientType,
@@ -2550,61 +2573,70 @@ pub async fn authorize_bound(
     let state = if let Some(s) = params.state.clone() {
         s
     } else if params.request_uri.is_some() {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut().append_pair(
-            "error",
-            CoreAuthErrorResponseType::RequestUriNotSupported.as_ref(),
-        );
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[(
+                "error",
+                CoreAuthErrorResponseType::RequestUriNotSupported.as_ref(),
+            )],
+        ));
     } else if params.request.is_some() {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut().append_pair(
-            "error",
-            CoreAuthErrorResponseType::RequestNotSupported.as_ref(),
-        );
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[(
+                "error",
+                CoreAuthErrorResponseType::RequestNotSupported.as_ref(),
+            )],
+        ));
     } else {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut()
-            .append_pair("error", CoreAuthErrorResponseType::InvalidRequest.as_ref());
-        url.query_pairs_mut()
-            .append_pair("error_description", "Missing state");
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[
+                ("error", CoreAuthErrorResponseType::InvalidRequest.as_ref()),
+                ("error_description", "Missing state"),
+            ],
+        ));
     };
 
     if let Some(CoreAuthPrompt::None) = params.prompt {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut().append_pair("state", &state);
-        url.query_pairs_mut().append_pair(
-            "error",
-            CoreAuthErrorResponseType::InteractionRequired.as_ref(),
-        );
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[
+                ("state", &state),
+                (
+                    "error",
+                    CoreAuthErrorResponseType::InteractionRequired.as_ref(),
+                ),
+            ],
+        ));
     }
 
     let Some(response_type) = params.response_type.as_ref() else {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut().append_pair("state", &state);
-        url.query_pairs_mut()
-            .append_pair("error", CoreAuthErrorResponseType::InvalidRequest.as_ref());
-        url.query_pairs_mut()
-            .append_pair("error_description", "Missing response_type");
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[
+                ("state", &state),
+                ("error", CoreAuthErrorResponseType::InvalidRequest.as_ref()),
+                ("error_description", "Missing response_type"),
+            ],
+        ));
     };
     // Only the authorization-code flow is implemented, and discovery advertises
     // only `code`. Any other response type goes back to the (validated)
     // redirect URI as `unsupported_response_type` (RFC 6749 §4.1.2.1), and no
     // login session is started.
     if !matches!(response_type, CoreResponseType::Code) {
-        let mut url = params.redirect_uri.url().clone();
-        url.query_pairs_mut().append_pair("state", &state);
-        url.query_pairs_mut().append_pair(
-            "error",
-            CoreAuthErrorResponseType::UnsupportedResponseType.as_ref(),
-        );
-        url.query_pairs_mut()
-            .append_pair("error_description", "Only response_type=code is supported.");
-        return Err(CustomError::Redirect(url.to_string()));
+        return Err(early_authorization_error(
+            &params,
+            &[
+                ("state", &state),
+                (
+                    "error",
+                    CoreAuthErrorResponseType::UnsupportedResponseType.as_ref(),
+                ),
+                ("error_description", "Only response_type=code is supported."),
+            ],
+        ));
     }
 
     // RFC 8707: a request that names a resource is bound to it for the whole
@@ -4912,18 +4944,21 @@ pub async fn sign_in(
     // resolves with the fallible `resolve_identity` and answers a fault in it
     // with a 503 (see the class match below).
     //
-    // SS4 flag 2 (8.27): the gate's refusals go back to the client as the authorization
-    // error response at the bound redirect_uri, like the deleted-id refusal above:
-    // `access_denied` for a deactivated (or erased) account, `temporarily_unavailable`
-    // when the gate could not decide. Flag 2 off keeps the 401 and 503 issuer pages.
+    // With SS4 flag 2 (8.27), and for a receiver with `account: "existing"` whatever that
+    // flag says, the gate's refusals go back to the client as the authorization error
+    // response at the bound redirect_uri: `access_denied` for a deactivated (or erased)
+    // account, `temporarily_unavailable` when the gate could not decide. Every other
+    // request gets the 401 and 503 issuer pages.
     if let Err(e) = crate::webauthn::reject_if_deactivated(synapse_client, &did).await {
         return Err(match e {
-            CustomError::Unauthorized(msg) if redirect_refusals => sign_in_refusal_redirect(
-                &redirect_uri,
-                &request,
-                CoreAuthErrorResponseType::AccessDenied,
-                &msg,
-            ),
+            CustomError::Unauthorized(msg) if redirect_refusals || existing_only => {
+                sign_in_refusal_redirect(
+                    &redirect_uri,
+                    &request,
+                    CoreAuthErrorResponseType::AccessDenied,
+                    &msg,
+                )
+            }
             CustomError::ServiceUnavailable(msg) if redirect_refusals || existing_only => {
                 sign_in_refusal_redirect(
                     &redirect_uri,
@@ -17639,6 +17674,100 @@ mod resource_binding_tests {
         .unwrap_or_else(|e| panic!("{e:?}"));
     }
 
+    /// A homeserver on which every account exists and is deactivated.
+    async fn deactivated_chat_server() -> SynapseClient {
+        use axum::http::{StatusCode, Uri};
+        let app = axum::Router::new().fallback(|uri: Uri| async move {
+            if uri.path().ends_with("is_localpart_available") {
+                let taken = r#"{"errcode":"M_USER_IN_USE"}"#.to_string();
+                (StatusCode::BAD_REQUEST, taken)
+            } else {
+                let user = serde_json::json!({"user_id": format!("@x:{SERVER}"),
+                    "display_name": null, "avatar_url": null,
+                    "is_suspended": false, "is_deactivated": true});
+                (StatusCode::OK, user.to_string())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("homeserver") });
+        SynapseClient::new(&format!("http://{addr}"), "secret")
+    }
+
+    #[tokio::test]
+    async fn a_closed_account_at_an_existing_account_receiver_goes_back_to_the_app() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let client = seed_client_with(&db, Registration::Public, may_refresh()).await;
+        let config = with_receiver(receiver_entry(&[&client], true, Some("Let {app} in?")));
+        let synapse = deactivated_chat_server().await;
+        for fragment in [false, true] {
+            let (session, secret) = proven_session(&db, &client, fragment).await;
+            let cookies = told_cookies(&session, &secret);
+            let refused = finish(&db, &config, Some(&synapse), &cookies)
+                .await
+                .expect_err("a closed account");
+            let got = answer(redirect_of(&refused), fragment);
+            assert_eq!(got["error"], "access_denied");
+            assert_eq!(got["state"], bound_test_request(&client).state);
+            assert!(!got.contains_key("code"));
+        }
+    }
+
+    #[tokio::test]
+    async fn early_errors_of_a_request_with_a_resource_respect_response_mode() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let client = seed_client_with(&db, Registration::Public, may_refresh()).await;
+        type Change = fn(&mut AuthorizeParams);
+        let cases: [(&str, Change); 6] = [
+            ("request_uri_not_supported", |p| {
+                p.state = None;
+                p.request_uri = Some(openidconnect::RequestUrl::new("urn:x".into()).unwrap());
+            }),
+            ("request_not_supported", |p| {
+                p.state = None;
+                p.request = Some("x".parse().unwrap());
+            }),
+            ("invalid_request", |p| p.state = None),
+            ("interaction_required", |p| {
+                p.prompt = Some(CoreAuthPrompt::None)
+            }),
+            ("invalid_request", |p| p.response_type = None),
+            ("unsupported_response_type", |p| {
+                p.response_type = Some(CoreResponseType::IdToken)
+            }),
+        ];
+        for (error, change) in cases {
+            for (resource, mode, fragment) in [
+                (Some(MCP), Some("fragment"), true),
+                (Some(MCP), Some("query"), false),
+                (None, Some("fragment"), false),
+            ] {
+                let mut request = params(&client, "openid", resource);
+                request.response_mode = mode.map(str::to_string);
+                change(&mut request);
+                let refused = authorize_bound(request, &db, &registry())
+                    .await
+                    .expect_err(error);
+                assert_eq!(answer(redirect_of(&refused), fragment)["error"], error);
+            }
+        }
+        // Without a resource the answer is what it always was.
+        let mut request = params(&client, "openid", None);
+        request.prompt = Some(CoreAuthPrompt::None);
+        request.response_mode = Some("fragment".into());
+        let refused = authorize_bound(request, &db, &registry())
+            .await
+            .expect_err("prompt=none");
+        assert_eq!(
+            redirect_of(&refused),
+            "https://example.com/cb?state=st&error=interaction_required"
+        );
+    }
+
     #[tokio::test]
     async fn the_sign_in_page_is_told_the_app_and_the_sentence() {
         let Some(db) = siwx_oidc::test_support::redis().await else {
@@ -17649,11 +17778,11 @@ mod resource_binding_tests {
         let (session, secret) = proven_session(&db, &client, false).await;
         let cookies = cookie_header(&format!("{SESSION_COOKIE_NAME}={session}"));
         let (headers, body) = sign_in_request(Some(&cookies), &db, &config).await.unwrap();
-        // The client registered no name, so its id stands for it.
+        // The client registered no name: the host of its return address stands for it.
         assert_eq!(
             serde_json::to_value(&body.0).unwrap(),
-            serde_json::json!({"app": client, "receiver":
-                {"sentence": format!("Let {client} in?"), "account": "existing"}})
+            serde_json::json!({"app": "example.com", "receiver":
+                {"sentence": "Let example.com in?", "account": "existing"}})
         );
         assert_eq!(headers["cache-control"], "no-store");
         let cookie = headers["set-cookie"].to_str().unwrap();
@@ -17680,10 +17809,30 @@ mod resource_binding_tests {
         let (headers, body) = sign_in_request(Some(&cookies), &db, &config).await.unwrap();
         assert_eq!(
             serde_json::to_value(&body.0).unwrap(),
-            serde_json::json!({"app": client, "receiver": null})
+            serde_json::json!({"app": "example.com", "receiver": null})
         );
         assert_eq!(headers["cache-control"], "no-store");
         assert!(headers.get("set-cookie").is_none());
+
+        // A return address without a host: the client id. A registered name wins.
+        let mut session = db
+            .get_session(ordinary.value().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        session.request.as_mut().unwrap().redirect_uri = "org.example.app:/cb".into();
+        db.set_session(ordinary.value().to_string(), session.clone())
+            .await
+            .unwrap();
+        let (_, hostless) = sign_in_request(Some(&cookies), &db, &config).await.unwrap();
+        assert_eq!(hostless.0.app, client);
+        let mut entry = db.get_client(client.clone()).await.unwrap().unwrap();
+        let mut named = serde_json::to_value(&entry.metadata).unwrap();
+        named["client_name"] = "Aqua Notes".into();
+        entry.metadata = serde_json::from_value(named).unwrap();
+        db.set_client(client.clone(), entry).await.unwrap();
+        let (_, named) = sign_in_request(Some(&cookies), &db, &config).await.unwrap();
+        assert_eq!(named.0.app, "Aqua Notes");
 
         for cookies in [None, Some(cookie_header("session=gone"))] {
             let refused = sign_in_request(cookies.as_ref(), &db, &config)
