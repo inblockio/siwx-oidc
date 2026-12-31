@@ -663,6 +663,12 @@ jobs:
           npm ci --no-audit --no-fund
           npm test
 
+      # The browser specs for receivers (receiver-*.spec.mjs) open the login page itself;
+      # static/build is not in the repository, the server serves what is built here.
+      - name: Build the login page
+        working-directory: js/ui
+        run: npm run build
+
       - name: Build siwx-oidc
         run: cargo build --bin siwx-oidc
 
