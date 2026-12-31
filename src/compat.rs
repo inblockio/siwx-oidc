@@ -1171,6 +1171,9 @@ fn token_store_unavailable() -> (StatusCode, Json<serde_json::Value>) {
 /// Rotation, the replay of a lost response and the refusals are the rotation
 /// script's (`RedisClient::rotate_refresh_token`), the same one `POST /token`
 /// runs.
+///
+/// A grant bound to a resource (RFC 8707) is refused like another relying party's,
+/// with or without delegated auth: it is renewed at `POST /token`.
 pub async fn refresh(
     State(state): State<CompatState>,
     Json(body): Json<RefreshRequest>,
@@ -1192,7 +1195,8 @@ pub async fn refresh(
         .peek_refresh_token(&body.refresh_token)
         .await;
     if let Ok(peek) = &peeked {
-        if !state.acts_on(peek.grant_kind()) {
+        let for_a_resource = matches!(peek, RefreshPeek::Grant(grant) if grant.resource.is_some());
+        if for_a_resource || !state.acts_on(peek.grant_kind()) {
             debug!("refresh refused: grant of another relying party");
             return invalid_refresh_token("Invalid refresh token");
         }

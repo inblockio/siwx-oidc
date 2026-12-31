@@ -468,7 +468,7 @@ below, for every registered client.
 
 | Member | Value | Effect |
 |---|---|---|
-| `apps` | a list of client ids, each one in `default_clients` | Only these clients may ask for the resource. Every other one is refused: at `/authorize` with `unauthorized_client`, at the code exchange with `invalid_target`, at a renewal with `unauthorized_client`. |
+| `apps` | a list of client ids, each one in `default_clients` | Only these clients may ask for the resource. Every other one is refused: at `/authorize` and `/sign_in` with `unauthorized_client`, at the code exchange with `invalid_target`, at a renewal with `unauthorized_client`. |
 | `account` | `"existing"` (the only value) | A key without a chat account is refused at `/sign_in` with `no_account`, and no account is made. Nothing is written at the homeserver, and the token names the account in `matrix_account` (`@localpart:server`). A homeserver that cannot answer is `temporarily_unavailable`, never `no_account`. |
 | `sentence` | 1 to 300 characters, no control characters | What the person says yes to on the sign-in page; `{app}` is replaced by the client's registered name, else the host of its return address, else its id (`GET /sign_in/request`). `/sign_in` issues a code only for a session the page was told it, else `temporarily_unavailable`. |
 
@@ -520,6 +520,10 @@ is bound to it for its whole flow, whatever the client's class:
 - Every renewal is judged by the settings as they are then, before the refresh token is rotated:
   a resource that is no longer configured is `invalid_target`, a client its `apps` no longer names
   is `unauthorized_client`. The refresh token stays as it is and works again when the entry is back.
+- `/sign_in` judges by the settings of the moment too: a resource taken out of them since
+  `/authorize` goes back to the client as `invalid_target`, and no code is issued.
+- The refresh token of such a grant is renewed at `/token` only;
+  `/_matrix/client/v3/refresh` answers it as an unknown token.
 - Errors that go back to the client for such a request are in the fragment for
   `response_mode=fragment`, else in the query.
 

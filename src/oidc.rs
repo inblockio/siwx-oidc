@@ -4606,11 +4606,29 @@ pub async fn sign_in(
     let redirect_uri = RedirectUrl::new(request.redirect_uri.clone())
         .map_err(|e| anyhow!("bound redirect_uri does not parse: {}", e))?;
 
-    // RFC 8707: the resource this request is bound to, as the settings name it now.
-    // `None` for an ordinary request, for a resource taken out of the settings since
-    // (the exchange refuses its code) and without a configuration (tests only).
+    // RFC 8707: the resource this request is bound to, as the settings name it now. One
+    // taken out of them since, or one that no longer allows this client, goes back to the
+    // app before the session is spent. `None` for an ordinary request and without a
+    // configuration (tests only).
     let receiver = match (request.resource.as_deref(), guest_config) {
-        (Some(uri), Some(config)) => configured_resources(config)?.find(uri).cloned(),
+        (Some(uri), Some(config)) => {
+            let refuse = |error, description| {
+                sign_in_refusal_redirect(&redirect_uri, &request, error, description)
+            };
+            let Some(receiver) = configured_resources(config)?.find(uri).cloned() else {
+                return Err(refuse(
+                    CoreAuthErrorResponseType::Extension(INVALID_TARGET.to_string()),
+                    UNKNOWN_RESOURCE_MSG,
+                ));
+            };
+            if !receiver.allows(&request.client_id) {
+                return Err(refuse(
+                    CoreAuthErrorResponseType::UnauthorizedClient,
+                    APP_NOT_ALLOWED_MSG,
+                ));
+            }
+            Some(receiver)
+        }
         _ => None,
     };
     // A resource with a sentence: the page must have been told it in this very
@@ -17766,6 +17784,87 @@ mod resource_binding_tests {
             redirect_of(&refused),
             "https://example.com/cb?state=st&error=interaction_required"
         );
+    }
+
+    #[tokio::test]
+    async fn the_settings_of_the_moment_decide_at_the_sign_in() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let client = seed_client_with(&db, Registration::Public, may_refresh()).await;
+        let named = with_receiver(receiver_entry(&[&client], true, Some("Let {app} in?")));
+        let removed = Config {
+            resources: HashMap::new(),
+            ..with_receiver(String::new())
+        };
+        let not_named = with_receiver(receiver_entry(&["somebody-else"], true, Some("?")));
+        for fragment in [false, true] {
+            for (config, error) in [
+                (&removed, "invalid_target"),
+                (&not_named, "unauthorized_client"),
+            ] {
+                let (seen, synapse) = chat_server(true, false).await;
+                let (session, secret) = proven_session(&db, &client, fragment).await;
+                let cookies = told_cookies(&session, &secret);
+                let refused = finish(&db, config, Some(&synapse), &cookies)
+                    .await
+                    .expect_err(error);
+                let got = answer(redirect_of(&refused), fragment);
+                assert_eq!(got["error"], error);
+                assert!(!got.contains_key("code"));
+                assert!(seen.lock().unwrap().is_empty());
+
+                // The session was not spent: it finishes once the entry is back.
+                let url = finish(&db, &named, Some(&synapse), &cookies)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e:?}"))
+                    .redirect_url;
+                assert!(answer(url.as_str(), fragment).contains_key("code"));
+            }
+        }
+    }
+
+    /// Without delegated auth the Matrix refresh endpoint serves every grant but a
+    /// receiver's, which is renewed at `/token`.
+    #[tokio::test]
+    async fn a_receivers_ticket_is_renewed_at_token_and_not_at_the_matrix_endpoint() {
+        let Some(db) = siwx_oidc::test_support::redis().await else {
+            return;
+        };
+        let key = EcdsaSigningKey::generate();
+        let config = generic_with_mcp();
+        for (resource, scope, at_matrix) in [
+            (Some(MCP), "aqua:read offline_access", false),
+            (None, "openid offline_access", true),
+        ] {
+            let client = seed_client_with(&db, Registration::Public, may_refresh()).await;
+            let code = seed_resource_code(&db, &client, scope, resource, ClientClass::Matrix).await;
+            let first = exchange(&db, &config, &key, &client, &code, None)
+                .await
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let rt = first.refresh_token().unwrap().secret().clone();
+            let response = crate::compat::refresh(
+                axum::extract::State(crate::compat::CompatState::new(db.clone(), None, &config)),
+                axum::Json(crate::compat::RefreshRequest {
+                    refresh_token: rt.clone(),
+                }),
+            )
+            .await;
+            let response = axum::response::IntoResponse::into_response(response);
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if at_matrix {
+                assert_eq!(status, 200, "{body}");
+            } else {
+                assert_eq!(status, 401, "{body}");
+                assert_eq!(body["error"], "Invalid refresh token");
+                let again = refresh(&db, &config, &key, &client, &rt).await;
+                assert_ne!(again.refresh_token().unwrap().secret(), &rt);
+            }
+        }
     }
 
     #[tokio::test]
