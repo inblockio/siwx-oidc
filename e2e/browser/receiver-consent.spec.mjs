@@ -132,6 +132,12 @@ test('a 500 from the route: the page as today', async ({ page }) => {
   await expectToday(page);
 });
 
+test('a 200 that cannot be read: no buttons, reload', async ({ page }) => {
+  await openLogin(page, (route) => route.fulfill({ contentType: 'application/json', body: '{"app":' }));
+  await expect(page.getByText('Please reload this page.')).toBeVisible();
+  await expect(page.locator('.login-card button')).toHaveCount(0);
+});
+
 test('no answer from the route: the page as today after 5 seconds', async ({ page }) => {
   await openLogin(page, () => {});
   await expectToday(page);

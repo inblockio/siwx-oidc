@@ -24,7 +24,7 @@ async function load(name) {
 	return import(pathToFileURL(out).href);
 }
 
-const { ORDINARY, viewFromAnswer, askSignInRequest } = await load('signInRequest');
+const { ORDINARY, RELOAD, viewFromAnswer, askSignInRequest } = await load('signInRequest');
 const { initialLoginState, reduceLoginState } = await load('loginReducer');
 
 const reply = (status, body) => async () => ({ status, json: async () => body });
@@ -34,6 +34,7 @@ test('an ordinary request changes only the name of the app', () => {
 		app: 'Element',
 		sentence: null,
 		existingOnly: false,
+		reload: false,
 	});
 });
 
@@ -43,11 +44,13 @@ test('a receiver carries its sentence and whether the account must exist', () =>
 		app: 'Notes',
 		sentence: '<b>Notes</b> may read',
 		existingOnly: true,
+		reload: false,
 	});
 	assert.deepEqual(viewFromAnswer(200, { app: 'Notes', receiver: { sentence: null, account: null } }), {
 		app: 'Notes',
 		sentence: null,
 		existingOnly: false,
+		reload: false,
 	});
 });
 
@@ -67,20 +70,13 @@ test('400, any other status and any other body leave the page as it was', () => 
 	}
 });
 
-test('a failing, unreadable or silent route gives the ordinary page', async () => {
+test('a failing or silent route gives the ordinary page', async () => {
 	const good = { app: 'Notes', receiver: null };
 	assert.equal((await askSignInRequest('/x', reply(200, good))).app, 'Notes');
 	const refused = async () => {
 		throw new TypeError('network');
 	};
 	assert.deepEqual(await askSignInRequest('/x', refused), ORDINARY);
-	const html = async () => ({
-		status: 200,
-		json: async () => {
-			throw new SyntaxError('not JSON');
-		},
-	});
-	assert.deepEqual(await askSignInRequest('/x', html), ORDINARY);
 
 	let signal;
 	const silent = (_url, init) => {
@@ -89,6 +85,18 @@ test('a failing, unreadable or silent route gives the ordinary page', async () =
 	};
 	assert.deepEqual(await askSignInRequest('/x', silent, 20), ORDINARY);
 	assert.equal(signal.aborted, true);
+});
+
+test('a 200 whose body is late or unreadable asks for a reload', async () => {
+	const unreadable = async () => ({
+		status: 200,
+		json: async () => {
+			throw new SyntaxError('not JSON');
+		},
+	});
+	assert.deepEqual(await askSignInRequest('/x', unreadable), RELOAD);
+	const stalled = async () => ({ status: 200, json: () => new Promise(() => {}) });
+	assert.deepEqual(await askSignInRequest('/x', stalled, 20), RELOAD);
 });
 
 test('existing only: a wallet sign-in goes on without the linking step', () => {

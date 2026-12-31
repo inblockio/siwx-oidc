@@ -537,6 +537,11 @@
 
 			{#if !view}
 				<!-- Waiting for /sign_in/request: no buttons yet. -->
+			{:else if view.reload}
+				<!-- The answer began and was lost: its cookie is set, so no buttons. -->
+				<div class="auth-section">
+					<p class="no-account" role="alert">Please reload this page.</p>
+				</div>
 			{:else if newUserGate && view.existingOnly}
 				<!-- === A key without an account, where none may be made === -->
 				<div class="auth-section gate-section">
