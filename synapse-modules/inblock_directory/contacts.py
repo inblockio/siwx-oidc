@@ -15,13 +15,12 @@
 #   Joins, name changes, reactions, stickers and polls do not count (in an encrypted
 #   room the server cannot tell what is inside, so it counts). A redacted message
 #   still counts: the person did write. A message the server has deleted (history
-#   purge, retention) does not. Rejected events never count, nor do soft-failed ones,
-#   which only events of other servers can be.
+#   purge, retention) does not. Rejected events never count.
 #
 # Synapse internals used (they can change in any release, which is why the bump
 # procedure runs the tests): the tables users, background_updates,
-# users_who_share_private_rooms, current_state_events, events, event_json,
-# room_memberships and user_directory.
+# users_who_share_private_rooms, current_state_events, events, room_memberships and
+# user_directory, and the database engine of the transaction.
 #
 # Nothing in this file logs, and no exception of its own carries a value.
 
@@ -29,6 +28,7 @@ import unicodedata
 from typing import Any
 
 from synapse.module_api import ModuleApi
+from synapse.storage.engines import PostgresEngine
 
 # The background jobs with which Synapse rebuilds its user directory. While one of
 # them is open the tables can be empty or half filled.
@@ -40,8 +40,8 @@ REBUILD_JOBS = (
 )
 
 # One text for PostgreSQL and SQLite. No literal percent sign may appear in it: Synapse
-# hands it to psycopg2 as a format string, so every pattern is a parameter.
-# Parameters: asker, asker, pattern of our own accounts, pattern of soft-failed.
+# hands it to psycopg2 as a format string.
+# Parameters: asker, asker.
 _CONTACTS_SQL = """
 WITH mine AS (
     SELECT DISTINCT s.room_id, s.other_user_id AS other
@@ -66,14 +66,6 @@ found AS (
     FROM mine m
     JOIN wrote a ON a.room_id = m.room_id AND a.sender = ?
     JOIN wrote b ON b.room_id = m.room_id AND b.sender = m.other
-    WHERE m.other LIKE ? OR EXISTS (
-        SELECT 1 FROM events x
-        JOIN event_json j ON j.event_id = x.event_id
-        WHERE x.room_id = m.room_id AND x.sender = m.other
-            AND x.type IN ('m.room.message', 'm.room.encrypted')
-            AND x.state_key IS NULL AND NOT x.outlier AND x.rejection_reason IS NULL
-            AND j.internal_metadata NOT LIKE ?
-    )
     GROUP BY m.other
 )
 SELECT f.other, COALESCE(d.display_name, (
@@ -110,9 +102,7 @@ def _rebuilding(txn: Any) -> bool:
     return txn.fetchone() is not None
 
 
-def _read(
-    txn: Any, asker: str, server_name: str, guest_user_type: str
-) -> list[tuple[str, str | None]]:
+def _read(txn: Any, asker: str, guest_user_type: str) -> list[tuple[str, str | None]]:
     txn.execute(
         "SELECT deactivated, locked, suspended, user_type FROM users WHERE name = ?",
         (asker,),
@@ -122,15 +112,15 @@ def _read(
         raise AccountRefused()
     if _rebuilding(txn):
         raise Rebuilding()
-    txn.execute(
-        _CONTACTS_SQL,
-        (asker, asker, "%:" + server_name, '%"soft_failed":true%'),
-    )
+    if isinstance(txn.database_engine, PostgresEngine):
+        # Compiling this query takes several times as long as running it.
+        txn.execute("SET LOCAL jit = off")
+    txn.execute(_CONTACTS_SQL, (asker, asker))
     return [(user_id, name) for user_id, name in txn]
 
 
 async def find_contacts(
-    api: ModuleApi, asker: str, server_name: str, guest_user_type: str
+    api: ModuleApi, asker: str, guest_user_type: str
 ) -> list[tuple[str, str | None]]:
     """The contacts of `asker`, an account of this server, as (user ID, display name
     or None), in no particular order.
@@ -138,7 +128,7 @@ async def find_contacts(
     Raises AccountRefused or Rebuilding.
     """
     found = await api.run_db_interaction(
-        "inblock_directory_contacts", _read, asker, server_name, guest_user_type
+        "inblock_directory_contacts", _read, asker, guest_user_type
     )
     # Asked again in a transaction of its own: a rebuild that empties the tables
     # while the contacts are read must not come out as "nobody".

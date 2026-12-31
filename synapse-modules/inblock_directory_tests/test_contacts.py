@@ -69,7 +69,7 @@ class ContactsTestCase(_Homeserver):
 
     def find(self, asker: str) -> dict[str, str | None]:
         found = self.get_success(
-            contacts.find_contacts(self.hs.get_module_api(), asker, "test", GUEST_TYPE)
+            contacts.find_contacts(self.hs.get_module_api(), asker, GUEST_TYPE)
         )
         self.assertEqual(len(found), len(dict(found)), "somebody is listed twice")
         return dict(found)
@@ -118,7 +118,6 @@ class ContactsTestCase(_Homeserver):
         room_id: str,
         sender: str,
         *,
-        soft_failed: bool = False,
         rejected: bool = False,
     ) -> None:
         """A message of a member of another server, stored the way federation would."""
@@ -134,7 +133,6 @@ class ContactsTestCase(_Homeserver):
         handler = self.hs.get_event_creation_handler()
         event, unpersisted = self.get_success(handler.create_new_client_event(builder))
         context = self.get_success(unpersisted.persist(event))
-        event.internal_metadata.soft_failed = soft_failed
         if rejected:
             context.rejected = "auth_error"
         persistence = self.hs.get_storage_controllers().persistence
@@ -345,13 +343,6 @@ class ContactsTestCase(_Homeserver):
         self.remote_message(room_id, remote, rejected=True)
         self.assertEqual(self.find(a), {})
 
-    def test_soft_failed_message_does_not_count(self) -> None:
-        a, remote, room_id = self.remote_room()
-        self.remote_message(room_id, remote, soft_failed=True)
-        self.assertEqual(self.find(a), {})
-        self.remote_message(room_id, remote)
-        self.assertEqual(self.find(a), {remote: "Remy Remote"})
-
     # ------------------------------------------------------------ names, accounts
 
     def test_contact_of_another_server_is_found_by_name(self) -> None:
@@ -416,7 +407,7 @@ class ContactsTestCase(_Homeserver):
             with self.subTest(asker=asker):
                 self.get_failure(
                     contacts.find_contacts(
-                        self.hs.get_module_api(), asker, "test", GUEST_TYPE
+                        self.hs.get_module_api(), asker, GUEST_TYPE
                     ),
                     contacts.AccountRefused,
                 )
@@ -432,7 +423,7 @@ class ContactsTestCase(_Homeserver):
 
     def assert_rebuilding(self, asker: str) -> None:
         self.get_failure(
-            contacts.find_contacts(self.hs.get_module_api(), asker, "test", GUEST_TYPE),
+            contacts.find_contacts(self.hs.get_module_api(), asker, GUEST_TYPE),
             contacts.Rebuilding,
         )
 
@@ -478,7 +469,7 @@ class ContactsTestCase(_Homeserver):
 
         with patch.object(api, "run_db_interaction", run_then_start_a_rebuild):
             self.get_failure(
-                contacts.find_contacts(api, a, "test", GUEST_TYPE),
+                contacts.find_contacts(api, a, GUEST_TYPE),
                 contacts.Rebuilding,
             )
         self.assertEqual(len(calls), 2)
@@ -687,7 +678,7 @@ class ContactsSpeedTestCase(_Homeserver):
         for _ in range(5):
             start = time.perf_counter()
             found = self.get_success(
-                contacts.find_contacts(api, asker, "test", GUEST_TYPE)
+                contacts.find_contacts(api, asker, GUEST_TYPE)
             )
             times.append((time.perf_counter() - start) * 1000)
             self.assertEqual({user_id for user_id, _ in found}, expected)
